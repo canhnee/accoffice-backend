@@ -48,19 +48,21 @@ pipeline {
                     usernameVariable: 'GIT_USER',
                     passwordVariable: 'GIT_TOKEN'
                 )]) {
-                    sh """
-                        rm -rf gitops-tmp
-                        git -c credential.helper='!echo password=$GIT_TOKEN; echo username=$GIT_USER; echo' clone https://git.dnt.group/k8s/k8s-gitops.git gitops-tmp
+                    sh '''
+                        rm -rf gitops-tmp git-askpass.sh
+                        printf '#!/bin/sh\ncase "$1" in\n  *Username*) echo "$GIT_USER" ;;\n  *) echo "$GIT_TOKEN" ;;\nesac\n' > git-askpass.sh
+                        chmod +x git-askpass.sh
+                        GIT_ASKPASS="$PWD/git-askpass.sh" git clone https://git.dnt.group/k8s/k8s-gitops.git gitops-tmp
                         cd gitops-tmp
-                        yq e '.images[0].newTag = "${env.IMAGE_TAG}"' -i ${KUSTOMIZE_FILE}
+                        yq e ".images[0].newTag = \\"$IMAGE_TAG\\"" -i "$KUSTOMIZE_FILE"
                         git config user.email "jenkins@phuchoangmai.xyz"
                         git config user.name "Jenkins CI"
-                        git add ${KUSTOMIZE_FILE}
-                        git diff --cached --quiet || git commit -m "ci: update ${APP_NAME} to ${env.IMAGE_TAG}"
-                        git push origin ${GITOPS_BRANCH}
+                        git add "$KUSTOMIZE_FILE"
+                        git diff --cached --quiet || git commit -m "ci: update $APP_NAME to $IMAGE_TAG"
+                        GIT_ASKPASS="$PWD/../git-askpass.sh" git push origin "$GITOPS_BRANCH"
                         cd ..
-                        rm -rf gitops-tmp
-                    """
+                        rm -rf gitops-tmp git-askpass.sh
+                    '''
                 }
             }
         }

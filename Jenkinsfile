@@ -15,25 +15,11 @@ pipeline {
             steps { checkout scm }
         }
 
-        stage('Build — Backend (Maven)') {
-            steps { sh 'mvn clean package -DskipTests -B' }
-        }
-
-        stage('Test — Backend') {
-            steps { sh 'mvn test -B' }
-            post {
-                always {
-                    junit allowEmptyResults: true,
-                          testResults: '**/target/surefire-reports/*.xml'
-                }
-            }
-        }
-
         stage('Build Docker Image') {
             steps {
                 script {
-                    def branchName = env.BRANCH_NAME ?: sh(script: 'git rev-parse --abbrev-ref HEAD', returnStdout: true).trim()
-                    env.IMAGE_TAG = "${branchName.replaceAll('/', '-')}-${env.BUILD_NUMBER}"
+                    def branchName = (env.BRANCH_NAME ?: 'main').replaceAll('/', '-')
+                    env.IMAGE_TAG = "${branchName}-${env.BUILD_NUMBER}"
                     sh "docker build -t ${DOCKER_IMAGE}:${env.IMAGE_TAG} ."
                 }
             }

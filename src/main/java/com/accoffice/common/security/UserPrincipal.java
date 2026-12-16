@@ -11,7 +11,8 @@ public record UserPrincipal(
         Long id,
         String username,
         String role,
-        boolean active
+        boolean active,
+        java.util.UUID sessionId
 ) implements UserDetails {
 
     @Override

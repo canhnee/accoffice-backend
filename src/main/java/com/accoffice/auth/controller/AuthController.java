@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.RequestParam;
 
 @RestController
 @RequestMapping("/api/auth")
@@ -29,6 +30,13 @@ public class AuthController {
     @PostMapping("/login")
     public ApiResponse<LoginResponse> login(@Valid @RequestBody LoginRequest request, HttpServletRequest http) {
         return ApiResponse.success(authService.login(request, http.getRemoteAddr()));
+    }
+
+    @PostMapping("/logout")
+    public ApiResponse<Void> logout(@AuthenticationPrincipal UserPrincipal principal,
+                                    @RequestParam(defaultValue = "false") boolean all, HttpServletRequest http) {
+        authService.logout(principal, all, http.getRemoteAddr());
+        return ApiResponse.success(null);
     }
 
     @GetMapping("/me")

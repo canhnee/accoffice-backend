@@ -42,6 +42,13 @@ public class Template {
     @Column(nullable = false)
     private int uses = 0;
 
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "fields_json", nullable = false)
+    private com.fasterxml.jackson.databind.JsonNode fields;
+
+    @Column(name = "created_by")
+    private Long createdBy;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt = OffsetDateTime.now();
 }

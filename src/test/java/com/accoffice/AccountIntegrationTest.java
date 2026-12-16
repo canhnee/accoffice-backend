@@ -34,6 +34,7 @@ class AccountIntegrationTest {
     @Autowired UserRepository users;
     @Autowired PasswordEncoder encoder;
     @Autowired JdbcClient db;
+    @Autowired jakarta.persistence.EntityManager entities;
     private long admin;
     private long employee;
     private static final String PASSWORD = "ExampleOnly123";
@@ -228,5 +229,63 @@ class AccountIntegrationTest {
                 .param("replace", Boolean.toString(replace)).header("Authorization", token);
         if (revision != null) req.param("revision", revision);
         return http.perform(req);
+    }
+
+    @Test
+    void libraryHidesStagingAndRestrictedContentAndChecksEveryWrite() throws Exception {
+        String adminToken = token("test_admin");
+        String userToken = token("test_user");
+        long id = db.sql("""
+                insert into files(section,prefix_path,name,mime,size,minio_key,is_internal,ready)
+                values ('phanmem','Demo','test.txt','text/plain',3,'library/test-unique',true,false) returning id
+                """).query(Long.class).single();
+        String url = "/api/files/" + id;
+        http.perform(get("/api/files").header("Authorization", adminToken))
+                .andExpect(content().string(not(containsString("test.txt"))));
+        http.perform(get(url + "/content").header("Authorization", adminToken)).andExpect(status().isNotFound());
+        db.sql("update files set ready=true where id=?").param(id).update();
+        entities.clear();
+        http.perform(get("/api/files").header("Authorization", adminToken))
+                .andExpect(content().string(containsString("test.txt")));
+        http.perform(get("/api/files").header("Authorization", userToken))
+                .andExpect(content().string(not(containsString("test.txt"))));
+        for (String path : new String[]{"/content", "/download-url"}) {
+            http.perform(get(url + path).header("Authorization", userToken)).andExpect(status().isForbidden());
+        }
+        var location = Map.of("prefixPath", "Demo/Token", "fileName", "new.txt", "internal", false);
+        http.perform(patch(url).header("Authorization", userToken).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(location))).andExpect(status().isForbidden());
+        http.perform(delete(url).header("Authorization", userToken)).andExpect(status().isForbidden());
+        http.perform(post(url + "/complete").header("Authorization", userToken)).andExpect(status().isForbidden());
+        http.perform(patch(url).header("Authorization", adminToken).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(location))).andExpect(status().isOk());
+        http.perform(get(url + "/download-url").header("Authorization", userToken))
+                .andExpect(jsonPath("$.data.url").value(url + "/content"));
+        http.perform(patch("/api/files/folder").header("Authorization", adminToken).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("from", "Demo", "to", "Kits", "internal", false))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").value(1));
+        http.perform(get("/api/files").header("Authorization", userToken))
+                .andExpect(content().string(containsString("Kits/Token")));
+        http.perform(delete(url + "?cancel=true").header("Authorization", adminToken)).andExpect(status().isConflict());
+        http.perform(get("/api/files/banks").header("Authorization", userToken))
+                .andExpect(jsonPath("$.data.MB", containsString("MBBank")))
+                .andExpect(jsonPath("$.data.NAB", containsString("NamABank")))
+                .andExpect(jsonPath("$.data.SMBC", containsString("Sumitomo")));
+    }
+
+    @Test
+    void onlyAdminPublishesGuides() throws Exception {
+        String adminToken = token("test_admin");
+        String userToken = token("test_user");
+        byte[] body = json.writeValueAsBytes(Map.of("title", "Guide title", "bodyMarkdown", "## Markdown"));
+        http.perform(post("/api/articles").header("Authorization", userToken).contentType(MediaType.APPLICATION_JSON)
+                .content(body)).andExpect(status().isForbidden());
+        var response = http.perform(post("/api/articles").header("Authorization", adminToken).contentType(MediaType.APPLICATION_JSON)
+                .content(body)).andExpect(status().isOk()).andReturn().getResponse();
+        String url = "/api/articles/" + json.readTree(response.getContentAsByteArray()).at("/data/id").asLong();
+        http.perform(get("/api/articles").header("Authorization", userToken))
+                .andExpect(content().string(containsString("Guide title")));
+        http.perform(delete(url).header("Authorization", userToken)).andExpect(status().isForbidden());
+        http.perform(delete(url).header("Authorization", adminToken)).andExpect(status().isOk());
     }
 }

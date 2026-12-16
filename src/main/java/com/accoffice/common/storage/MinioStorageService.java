@@ -1,10 +1,9 @@
 package com.accoffice.common.storage;
 
-import io.minio.BucketExistsArgs;
-import io.minio.GetPresignedObjectUrlArgs;
-import io.minio.MakeBucketArgs;
-import io.minio.MinioClient;
-import io.minio.RemoveObjectArgs;
+import com.accoffice.common.exception.BusinessException;
+import com.accoffice.common.exception.ErrorCode;
+import io.minio.*;
+import io.minio.errors.ErrorResponseException;
 import io.minio.http.Method;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -51,18 +50,31 @@ public class MinioStorageService {
         }
     }
 
-    public String presignGetUrl(String objectKey, int expiryMinutes) {
+    public void verifyAndCopy(String staging, String destination, long expected) {
         try {
-            return minioClient.getPresignedObjectUrl(
-                    GetPresignedObjectUrlArgs.builder()
-                            .method(Method.GET)
-                            .bucket(bucket)
-                            .object(objectKey)
-                            .expiry(expiryMinutes, TimeUnit.MINUTES)
-                            .build()
-            );
+            var stat = minioClient.statObject(StatObjectArgs.builder().bucket(bucket).object(staging).build());
+            if (stat.size() != expected) {
+                throw new BusinessException(ErrorCode.INVALID_INPUT, "Dung lượng đã tải không khớp với tệp đã chọn.");
+            }
+            // A still-valid PUT URL must never overwrite a published object.
+            var source = CopySource.builder().bucket(bucket).object(staging).matchETag(stat.etag()).build();
+            minioClient.copyObject(CopyObjectArgs.builder().bucket(bucket).object(destination).source(source).build());
+        } catch (BusinessException e) {
+            throw e;
+        } catch (ErrorResponseException e) {
+            throw new BusinessException(ErrorCode.CONFLICT, "Tệp chưa tải xong hoặc đã thay đổi. Hãy tải lại.");
         } catch (Exception e) {
-            throw new IllegalStateException("Không thể tạo presigned download URL", e);
+            throw new BusinessException(ErrorCode.EXTERNAL_ERROR, "Không xác nhận được tệp trên MinIO.");
+        }
+    }
+
+    public GetObjectResponse open(String key) {
+        try {
+            return minioClient.getObject(GetObjectArgs.builder().bucket(bucket).object(key).build());
+        } catch (ErrorResponseException e) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy nội dung tệp.");
+        } catch (Exception e) {
+            throw new BusinessException(ErrorCode.EXTERNAL_ERROR, "Không đọc được kho MinIO.");
         }
     }
 

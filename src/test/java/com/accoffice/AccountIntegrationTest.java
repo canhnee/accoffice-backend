@@ -178,4 +178,55 @@ class AccountIntegrationTest {
         http.perform(get("/api/admin/settings").header("Authorization", actor))
                 .andExpect(jsonPath("$.data.packages[0].price").value(123));
     }
+
+    @Test
+    void taxReadsAreSharedButImportRequiresAdminAndMatchingPreview() throws Exception {
+        String userToken = token("test_user");
+        String adminToken = token("test_admin");
+        http.perform(get("/api/tax/packages").header("Authorization", userToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].price").isNumber())
+                .andExpect(jsonPath("$.data[0].legalEntities").doesNotExist());
+        http.perform(get("/api/tax/mst/abc").header("Authorization", userToken))
+                .andExpect(status().isBadRequest());
+        String csv = "\uFEFFma_tinh,ten_tinh,ma_xa,ten_xa,ma_cq,ten_cq\n"
+                + "01,Tỉnh mẫu,001,Xã Đông,0009,\"BHXH, Khu 1\"\n";
+        upload(userToken, csv, true, null).andExpect(status().isForbidden());
+        int count = db.sql("select count(*) from bhxh").query(Integer.class).single();
+        String revision = preview(adminToken, csv, true);
+        org.junit.jupiter.api.Assertions.assertEquals(count, db.sql("select count(*) from bhxh").query(Integer.class).single());
+        upload(adminToken, csv, false, revision).andExpect(status().isConflict());
+        upload(adminToken, csv, true, revision).andExpect(status().isOk());
+        http.perform(get("/api/tax/bhxh/provinces").header("Authorization", userToken))
+                .andExpect(jsonPath("$.data[0].code").value("01"));
+        http.perform(get("/api/tax/bhxh?province=02").header("Authorization", userToken))
+                .andExpect(jsonPath("$.data").isEmpty());
+        String changed = csv.replace("0009", "0020");
+        String stale = preview(adminToken, changed, false);
+        String tsv = "ma_tinh\tten_tinh\tma_xa\tten_xa\tma_cq\tten_cq\n02\tTỉnh B\t002\tXã B\t03\tBHXH B";
+        upload(adminToken, tsv, false, preview(adminToken, tsv, false)).andExpect(status().isOk());
+        upload(adminToken, changed, false, stale).andExpect(status().isConflict());
+        upload(adminToken, csv + "01,Tỉnh mẫu,001,Xã Đông,99,Khác", true, revision)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.message", containsString("Dòng 3")));
+        upload(adminToken, csv.replace("0009", ""), true, revision)
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.message", containsString("ma_cq")));
+        http.perform(get("/api/tax/bhxh?province=01").header("Authorization", userToken))
+                .andExpect(jsonPath("$.data[0].agency").value("0009"))
+                .andExpect(jsonPath("$.data[0].office").value("BHXH, Khu 1"));
+        upload(adminToken, changed, false, preview(adminToken, changed, false))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.updated").value(1));
+        upload(adminToken, csv, true, preview(adminToken, csv, true))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.removed").value(1));
+    }
+
+    private String preview(String token, String csv, boolean replace) throws Exception {
+        var response = upload(token, csv, replace, null).andExpect(status().isOk()).andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).at("/data/revision").asText();
+    }
+
+    private ResultActions upload(String token, String csv, boolean replace, String revision) throws Exception {
+        var req = multipart("/api/admin/bhxh/import").file("file", csv.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .param("replace", Boolean.toString(replace)).header("Authorization", token);
+        if (revision != null) req.param("revision", revision);
+        return http.perform(req);
+    }
 }

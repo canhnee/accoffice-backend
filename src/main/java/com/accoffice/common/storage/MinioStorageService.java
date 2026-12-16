@@ -68,6 +68,17 @@ public class MinioStorageService {
         }
     }
 
+    public void putDocument(String key, byte[] data) {
+        ensureBucketExists();
+        try {
+            minioClient.putObject(io.minio.PutObjectArgs.builder().bucket(bucket).object(key)
+                    .contentType("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                    .stream(new java.io.ByteArrayInputStream(data), data.length, -1).build());
+        } catch (Exception ex) {
+            throw new BusinessException(ErrorCode.EXTERNAL_ERROR, "Không lưu được mẫu Word.");
+        }
+    }
+
     public GetObjectResponse open(String key) {
         try {
             return minioClient.getObject(GetObjectArgs.builder().bucket(bucket).object(key).build());

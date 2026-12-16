@@ -75,8 +75,14 @@ class AccountIntegrationTest {
             login(i % 2 == 0 ? "test_USER" : "test_user@example.org", "bad", "192.0.2." + i)
                     .andExpect(status().isUnauthorized());
         }
-        login("test_user", PASSWORD, "192.0.2.11").andExpect(status().isTooManyRequests());
+        login("test_user", PASSWORD, "192.0.2.11")
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("phút")));
         token("test_admin");
+        // After 5m initial lockout expires, 6th wrong attempt escalates to 10m; after 16m all expire.
+        db.sql("UPDATE login_attempts SET ts=now()-interval '6 minutes' WHERE login_key='test_user'").update();
+        login("test_user", "bad", "192.0.2.12").andExpect(status().isUnauthorized());
+        login("test_user", PASSWORD, "192.0.2.13").andExpect(status().isTooManyRequests());
         db.sql("UPDATE login_attempts SET ts=now()-interval '16 minutes' WHERE login_key='test_user'").update();
         token("test_user@example.org");
     }

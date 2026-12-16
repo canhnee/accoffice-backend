@@ -18,21 +18,51 @@ class LoginAttempts {
 
     void check(String key, String ip) {
         db.sql("DELETE FROM login_attempts WHERE ts < now() - interval '24 hours'").update();
-        int seconds = db.sql("""
-                SELECT coalesce(ceil(extract(epoch FROM max(ts) + interval '15 minutes' - clock_timestamp())), 0)::int
-                FROM (
-                  (SELECT ts FROM login_attempts WHERE login_key = ? ORDER BY ts DESC LIMIT 1 OFFSET 4)
-                  UNION ALL
-                  (SELECT ts FROM login_attempts WHERE ip = ? ORDER BY ts DESC LIMIT 1 OFFSET 7)
-                ) limits
-                """).params(key, ip).query(Integer.class).single();
+        int accountWait = remainingSeconds(
+                "SELECT count(*)::int AS cnt, max(ts) AS latest FROM login_attempts WHERE login_key = ?",
+                key, 5);
+        int ipWait = remainingSeconds(
+                "SELECT count(*)::int AS cnt, max(ts) AS latest FROM login_attempts WHERE ip = ?",
+                ip, 8);
+        int seconds = Math.max(accountWait, ipWait);
         if (seconds > 0) {
             throw new BusinessException(ErrorCode.TOO_MANY_REQUESTS,
-                    "Đăng nhập sai quá nhiều lần. Thử lại sau " + seconds + " giây.");
+                    "Đăng nhập sai quá nhiều lần. Thử lại sau " + formatWait(seconds) + ".");
         }
+    }
+
+    private int remainingSeconds(String sql, String value, int threshold) {
+        return db.sql(sql).param(value).query((rs, i) -> {
+            int count = rs.getInt("cnt");
+            if (count < threshold) return 0;
+            var latest = rs.getTimestamp("latest");
+            if (latest == null) return 0;
+            int lockMinutes = lockMinutes(count - threshold);
+            return db.sql("SELECT greatest(0, ceil(extract(epoch FROM (?::timestamptz + (? * interval '1 minute') - clock_timestamp())))::int)")
+                    .params(latest, lockMinutes)
+                    .query(Integer.class)
+                    .single();
+        }).single();
+    }
+
+    static int lockMinutes(int escalationStep) {
+        if (escalationStep <= 0) return 5;
+        if (escalationStep == 1) return 10;
+        return 15;
+    }
+
+    static String formatWait(int totalSeconds) {
+        int minutes = totalSeconds / 60;
+        int seconds = totalSeconds % 60;
+        if (minutes <= 0) return seconds + " giây";
+        return minutes + " phút " + seconds + " giây";
     }
 
     void failed(String key, String ip) {
         db.sql("INSERT INTO login_attempts(login_key, ip) VALUES (?, ?)").params(key, ip).update();
+    }
+
+    void clear(String key) {
+        db.sql("DELETE FROM login_attempts WHERE login_key = ?").param(key).update();
     }
 }

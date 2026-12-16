@@ -54,6 +54,7 @@ public class AuthService {
             throw new BusinessException(ErrorCode.UNAUTHORIZED, "Sai tài khoản hoặc mật khẩu");
         }
         if (!user.isActive()) throw new BusinessException(ErrorCode.FORBIDDEN, "Tài khoản đã bị khóa");
+        attempts.clear(key);
         String token = tokens.generateToken(user);
         events.publishEvent(new ActivityEvent(user.getId(), "Đăng nhập", user.getUsername(), ip));
         return new LoginResponse(token, toProfile(user));

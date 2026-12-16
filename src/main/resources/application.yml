@@ -1,4 +1,13 @@
+server:
+  address: ${SERVER_ADDRESS:0.0.0.0}
+  port: ${SERVER_PORT:8080}
+
 spring:
+  jackson:
+    deserialization:
+      accept-float-as-int: false
+  config:
+    import: "optional:file:.env[.properties]"
   application:
     name: accoffice-backend
   datasource:
@@ -23,7 +32,7 @@ spring:
 
 app:
   jwt:
-    secret: ${JWT_SECRET:change-this-to-a-secure-256-bit-secret-key-in-production-accoffice}
+    secret: ${JWT_SECRET:${random.uuid}}
     expiration-ms: ${JWT_EXPIRATION_MS:43200000}
   minio:
     endpoint: ${MINIO_ENDPOINT:http://localhost:9000}

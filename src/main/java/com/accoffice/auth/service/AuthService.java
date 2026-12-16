@@ -10,67 +10,81 @@ import com.accoffice.common.event.ActivityEvent;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.security.JwtTokenProvider;
+import com.accoffice.common.security.UserPrincipal;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
+import java.util.Locale;
+import java.util.UUID;
 
 @Service
 public class AuthService {
+    private final UserRepository users;
+    private final PasswordEncoder encoder;
+    private final JwtTokenProvider tokens;
+    private final ApplicationEventPublisher events;
+    private final LoginAttempts attempts;
+    private final String dummyHash;
 
-    private final UserRepository userRepository;
-    private final PasswordEncoder passwordEncoder;
-    private final JwtTokenProvider jwtTokenProvider;
-    private final ApplicationEventPublisher eventPublisher;
-
-    public AuthService(
-            UserRepository userRepository,
-            PasswordEncoder passwordEncoder,
-            JwtTokenProvider jwtTokenProvider,
-            ApplicationEventPublisher eventPublisher
-    ) {
-        this.userRepository = userRepository;
-        this.passwordEncoder = passwordEncoder;
-        this.jwtTokenProvider = jwtTokenProvider;
-        this.eventPublisher = eventPublisher;
+    public AuthService(UserRepository users, PasswordEncoder encoder, JwtTokenProvider tokens,
+                       ApplicationEventPublisher events, LoginAttempts attempts) {
+        this.users = users;
+        this.encoder = encoder;
+        this.tokens = tokens;
+        this.events = events;
+        this.attempts = attempts;
+        this.dummyHash = encoder.encode(UUID.randomUUID().toString());
     }
 
-    public LoginResponse login(LoginRequest request, String clientIp) {
-        User user = userRepository.findByUsername(request.username().trim())
-                .orElseThrow(() -> new BusinessException(ErrorCode.UNAUTHORIZED, "Sai tài khoản hoặc mật khẩu"));
-
-        if (!user.isActive()) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, "Tài khoản đã bị khóa");
-        }
-        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+    // Persist failed attempts even when returning a business error.
+    @Transactional(noRollbackFor = BusinessException.class)
+    public LoginResponse login(LoginRequest request, String ip) {
+        String login = request.username().strip().toLowerCase(Locale.ROOT);
+        attempts.lockIp(ip);
+        User user = users.lockByLogin(login).orElse(null);
+        String key = user == null ? login : user.getUsername();
+        attempts.check(key, ip);
+        boolean matches = request.password().getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 72
+                && encoder.matches(request.password(), user == null ? dummyHash : user.getPasswordHash());
+        if (!matches || user == null) {
+            attempts.failed(key, ip);
             throw new BusinessException(ErrorCode.UNAUTHORIZED, "Sai tài khoản hoặc mật khẩu");
         }
-
-        String token = jwtTokenProvider.generateToken(user.getId(), user.getUsername(), user.getRole().name());
-        eventPublisher.publishEvent(new ActivityEvent(user.getId(), "Đăng nhập", user.getUsername(), clientIp));
-
+        if (!user.isActive()) throw new BusinessException(ErrorCode.FORBIDDEN, "Tài khoản đã bị khóa");
+        String token = tokens.generateToken(user);
+        events.publishEvent(new ActivityEvent(user.getId(), "Đăng nhập", user.getUsername(), ip));
         return new LoginResponse(token, toProfile(user));
     }
 
-    public UserProfileResponse getProfile(Long userId) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy người dùng"));
-        return toProfile(user);
+    public UserProfileResponse getProfile(Long id) {
+        return toProfile(users.findById(id).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND)));
     }
 
     @Transactional
-    public void changePassword(Long userId, ChangePasswordRequest request, String clientIp) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
-        if (!passwordEncoder.matches(request.oldPassword(), user.getPasswordHash())) {
+    public void logout(UserPrincipal user, boolean all, String ip) {
+        if (all) tokens.revokeAll(user.id());
+        else tokens.revoke(user);
+        events.publishEvent(new ActivityEvent(user.id(), "Đăng xuất", all ? "Mọi thiết bị" : "Phiên hiện tại", ip));
+    }
+
+    @Transactional
+    public void changePassword(Long id, ChangePasswordRequest request, String ip) {
+        User user = users.lockById(id).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
+        if (request.oldPassword().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72
+                || !encoder.matches(request.oldPassword(), user.getPasswordHash())) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Mật khẩu cũ không chính xác");
         }
-        user.setPasswordHash(passwordEncoder.encode(request.newPassword()));
+        PasswordPolicy.check(request.newPassword());
+        if (request.oldPassword().equals(request.newPassword())) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "Mật khẩu mới phải khác mật khẩu cũ");
+        }
+        user.setPasswordHash(encoder.encode(request.newPassword()));
         user.setUpdatedAt(OffsetDateTime.now());
-        userRepository.save(user);
-        eventPublisher.publishEvent(new ActivityEvent(userId, "Đổi mật khẩu", user.getUsername(), clientIp));
+        tokens.revokeAll(id);
+        events.publishEvent(new ActivityEvent(id, "Đổi mật khẩu", user.getUsername(), ip));
     }
 
     private UserProfileResponse toProfile(User u) {

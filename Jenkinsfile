@@ -50,7 +50,7 @@ pipeline {
                 )]) {
                     sh """
                         rm -rf gitops-tmp
-                        git clone https://\$GIT_USER:\$GIT_TOKEN@git.dnt.group/k8s/k8s-gitops.git gitops-tmp
+                        git -c credential.helper='!echo password=$GIT_TOKEN; echo username=$GIT_USER; echo' clone https://git.dnt.group/k8s/k8s-gitops.git gitops-tmp
                         cd gitops-tmp
                         yq e '.images[0].newTag = "${env.IMAGE_TAG}"' -i ${KUSTOMIZE_FILE}
                         git config user.email "jenkins@phuchoangmai.xyz"

@@ -42,6 +42,9 @@ public class StoredFile {
     @Column(name = "is_internal", nullable = false)
     private boolean internal;
 
+    @Column(nullable = false)
+    private boolean ready;
+
     @Column(name = "created_by")
     private Long createdBy;
 

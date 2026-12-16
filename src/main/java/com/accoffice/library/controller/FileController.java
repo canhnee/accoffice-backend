@@ -2,64 +2,104 @@ package com.accoffice.library.controller;
 
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
+import com.accoffice.common.storage.MinioStorageService;
+import com.accoffice.library.dto.request.FileLocation;
 import com.accoffice.library.dto.request.PresignUploadRequest;
 import com.accoffice.library.dto.response.FileItemResponse;
 import com.accoffice.library.dto.response.PresignUploadResponse;
 import com.accoffice.library.service.FileService;
+import com.accoffice.library.service.BankDirectory;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ContentDisposition;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.web.bind.annotation.DeleteMapping;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
 @RestController
+@RequiredArgsConstructor
 @RequestMapping("/api/files")
 public class FileController {
+    private final FileService files;
+    private final BankDirectory banks;
 
-    private final FileService fileService;
-
-    public FileController(FileService fileService) {
-        this.fileService = fileService;
+    @GetMapping("/banks")
+    public ApiResponse<Map<String, String>> banks() {
+        return ApiResponse.success(banks.names);
     }
 
+    private final MinioStorageService storage;
+
     @GetMapping
-    public ApiResponse<List<FileItemResponse>> list(@RequestParam(defaultValue = "phanmem") String section) {
-        return ApiResponse.success(fileService.listBySection(section));
+    public ApiResponse<List<FileItemResponse>> list(@RequestParam(defaultValue = "phanmem") String section,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(files.listBySection(section, actor));
     }
 
     @PostMapping("/presign")
     @PreAuthorize("hasRole('ADMIN')")
-    public ApiResponse<PresignUploadResponse> presignUpload(
-            @Valid @RequestBody PresignUploadRequest request,
-            @AuthenticationPrincipal UserPrincipal principal,
-            HttpServletRequest http
-    ) {
-        return ApiResponse.success(fileService.createPresignedUpload(request, principal.id(), http.getRemoteAddr()));
+    public ApiResponse<PresignUploadResponse> presign(@Valid @RequestBody PresignUploadRequest input,
+            @AuthenticationPrincipal UserPrincipal actor, HttpServletRequest http) {
+        return ApiResponse.success(files.createPresignedUpload(input, actor, http.getRemoteAddr()));
+    }
+
+    @PostMapping("/{id}/complete")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ApiResponse<FileItemResponse> complete(@PathVariable Long id,
+            @AuthenticationPrincipal UserPrincipal actor, HttpServletRequest http) {
+        return ApiResponse.success(files.complete(id, actor, http.getRemoteAddr()));
+    }
+
+    public record FolderMove(@jakarta.validation.constraints.NotBlank String from,
+                             @jakarta.validation.constraints.NotBlank String to, boolean internal) {}
+
+    @PatchMapping("/folder")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ApiResponse<Integer> moveFolder(@Valid @RequestBody FolderMove input,
+            @AuthenticationPrincipal UserPrincipal actor, HttpServletRequest http) {
+        return ApiResponse.success(files.moveFolder(input.from(), input.to(), input.internal(), actor, http.getRemoteAddr()));
+    }
+
+    @PatchMapping("/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ApiResponse<FileItemResponse> move(@PathVariable Long id, @Valid @RequestBody FileLocation input,
+            @AuthenticationPrincipal UserPrincipal actor, HttpServletRequest http) {
+        return ApiResponse.success(files.move(id, input, actor, http.getRemoteAddr()));
     }
 
     @GetMapping("/{id}/download-url")
-    public ApiResponse<Map<String, String>> downloadUrl(@PathVariable Long id) {
-        return ApiResponse.success(Map.of("url", fileService.getDownloadUrl(id)));
+    public ApiResponse<Map<String, String>> downloadUrl(@PathVariable Long id, @AuthenticationPrincipal UserPrincipal actor) {
+        files.readable(id, actor);
+        return ApiResponse.success(Map.of("url", "/api/files/" + id + "/content"));
+    }
+
+    @GetMapping("/{id}/content")
+    public void download(@PathVariable Long id, @AuthenticationPrincipal UserPrincipal actor,
+            HttpServletRequest http, HttpServletResponse response) throws IOException {
+        var file = files.readable(id, actor);
+        try (var stream = storage.open(file.getMinioKey())) {
+            files.log(actor, "Đọc tệp", file, http.getRemoteAddr());
+            response.setHeader("Cache-Control", "private, no-store");
+            response.setHeader("Content-Disposition", ContentDisposition.attachment()
+                    .filename(file.getName(), StandardCharsets.UTF_8).build().toString());
+            response.setContentType("application/octet-stream");
+            response.setContentLengthLong(file.getSize());
+            stream.transferTo(response.getOutputStream());
+        }
     }
 
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN')")
-    public ApiResponse<Void> delete(
-            @PathVariable Long id,
-            @AuthenticationPrincipal UserPrincipal principal,
-            HttpServletRequest http
-    ) {
-        fileService.deleteFile(id, principal.id(), http.getRemoteAddr());
+    public ApiResponse<Void> delete(@PathVariable Long id, @RequestParam(defaultValue = "false") boolean cancel,
+            @AuthenticationPrincipal UserPrincipal actor, HttpServletRequest http) {
+        files.deleteFile(id, cancel, actor, http.getRemoteAddr());
         return ApiResponse.success(null);
     }
 }

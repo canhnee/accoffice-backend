@@ -2,6 +2,7 @@ package com.accoffice.auth.controller;
 
 import com.accoffice.auth.dto.request.ChangePasswordRequest;
 import com.accoffice.auth.dto.request.LoginRequest;
+import com.accoffice.auth.dto.request.RefreshRequest;
 import com.accoffice.auth.dto.response.LoginResponse;
 import com.accoffice.auth.dto.response.UserProfileResponse;
 import com.accoffice.auth.service.AuthService;
@@ -30,6 +31,11 @@ public class AuthController {
     @PostMapping("/login")
     public ApiResponse<LoginResponse> login(@Valid @RequestBody LoginRequest request, HttpServletRequest http) {
         return ApiResponse.success(authService.login(request, http.getRemoteAddr()));
+    }
+
+    @PostMapping("/refresh")
+    public ApiResponse<LoginResponse> refresh(@Valid @RequestBody RefreshRequest request) {
+        return ApiResponse.success(authService.refresh(request));
     }
 
     @PostMapping("/logout")

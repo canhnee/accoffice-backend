@@ -2,6 +2,7 @@ package com.accoffice.auth.service;
 
 import com.accoffice.auth.dto.request.ChangePasswordRequest;
 import com.accoffice.auth.dto.request.LoginRequest;
+import com.accoffice.auth.dto.request.RefreshRequest;
 import com.accoffice.auth.dto.response.LoginResponse;
 import com.accoffice.auth.dto.response.UserProfileResponse;
 import com.accoffice.auth.model.User;
@@ -55,9 +56,18 @@ public class AuthService {
         }
         if (!user.isActive()) throw new BusinessException(ErrorCode.FORBIDDEN, "Tài khoản đã bị khóa");
         attempts.clear(key);
-        String token = tokens.generateToken(user);
+        var sessionTokens = tokens.generateSessionTokens(user);
         events.publishEvent(new ActivityEvent(user.getId(), "Đăng nhập", user.getUsername(), ip));
-        return new LoginResponse(token, toProfile(user));
+        return new LoginResponse(sessionTokens.accessToken(), sessionTokens.refreshToken(), toProfile(user));
+    }
+
+    @Transactional
+    public LoginResponse refresh(RefreshRequest request) {
+        var refreshed = tokens.refreshSession(request.refreshToken());
+        User user = users.findById(refreshed.userId())
+                .filter(User::isActive)
+                .orElseThrow(() -> new BusinessException(ErrorCode.UNAUTHORIZED, "Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại."));
+        return new LoginResponse(refreshed.tokens().accessToken(), refreshed.tokens().refreshToken(), toProfile(user));
     }
 
     public UserProfileResponse getProfile(Long id) {

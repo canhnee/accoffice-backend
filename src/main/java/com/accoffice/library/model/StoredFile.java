@@ -69,6 +69,13 @@ public class StoredFile {
     @Column(name = "purge_after")
     private OffsetDateTime purgeAfter;
 
+    @Column(name = "folder_id")
+    private Long folderId;
+
+    @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.JSON)
+    @Column(name = "metadata_json")
+    private com.fasterxml.jackson.databind.JsonNode metadataJson;
+
     @Column(name = "created_by")
     private Long createdBy;
 

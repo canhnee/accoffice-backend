@@ -4,6 +4,7 @@ import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.security.UserPrincipal;
 import com.accoffice.signing.model.SigningHistory;
 import com.accoffice.signing.repository.SigningHistoryRepository;
+import com.accoffice.storage.PersonalStorageService;
 import com.accoffice.storage.StorageCoreService;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
@@ -33,7 +34,7 @@ class SigningHistoryControllerTest {
             return entity;
         });
 
-        var controller = new SigningHistoryController(repo, storage);
+        var controller = new SigningHistoryController(repo, storage, mock(PersonalStorageService.class));
         var file = new MockMultipartFile("file", "hop-dong.pdf", "application/pdf", "%PDF-1.4".getBytes(StandardCharsets.UTF_8));
 
         var resJson = controller.createMetadata(
@@ -67,7 +68,7 @@ class SigningHistoryControllerTest {
         when(repo.findByIdAndUserId(5L, 9L)).thenReturn(Optional.empty());
         when(repo.saveAndFlush(any(SigningHistory.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        var controller = new SigningHistoryController(repo, storage);
+        var controller = new SigningHistoryController(repo, storage, mock(PersonalStorageService.class));
         var updated = controller.rename(5L, new SigningHistoryController.RenameRequest("moi:2026.pdf"), actor(7L, "ketoan"));
 
         assertEquals("moi-2026.pdf", updated.data().filename());
@@ -93,7 +94,7 @@ class SigningHistoryControllerTest {
 
         when(repo.findAllByUserId(7L)).thenReturn(List.of(first, second));
 
-        var controller = new SigningHistoryController(repo, storage);
+        var controller = new SigningHistoryController(repo, storage, mock(PersonalStorageService.class));
         controller.clearAll(actor(7L, "ketoan"));
 
         verify(storage).enqueueCleanup("signing-history/7/a.pdf", 0);

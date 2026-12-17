@@ -10,6 +10,7 @@ import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.JwtTokenProvider;
 import com.accoffice.common.security.UserPrincipal;
+import com.accoffice.storage.PersonalStorageService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -33,6 +34,7 @@ public class UserAdminController {
     private final JwtTokenProvider tokens;
     private final PasswordEncoder encoder;
     private final ApplicationEventPublisher events;
+    private final PersonalStorageService personalStorage;
 
     public record Create(@NotBlank @Pattern(regexp = "[a-zA-Z0-9._-]{3,80}") String username,
                          @NotBlank @Size(max = 120) String fullName,
@@ -89,6 +91,7 @@ public class UserAdminController {
         }
         User user = first.getId().equals(id) ? first : second;
         if (!input.active() || user.getRole() != input.role()) tokens.revokeAll(id);
+        if (!input.active()) personalStorage.cancelUserReservedUploads(id);
         return save(user, input, actor, http);
     }
 

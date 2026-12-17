@@ -6,6 +6,7 @@ import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
 import com.accoffice.signing.model.SigningHistory;
 import com.accoffice.signing.repository.SigningHistoryRepository;
+import com.accoffice.storage.PersonalStorageService;
 import com.accoffice.storage.StorageCoreService;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -32,6 +33,7 @@ public class SigningHistoryController {
 
     private final SigningHistoryRepository histories;
     private final StorageCoreService storage;
+    private final PersonalStorageService personal;
 
     public record HistoryItem(
             Long id,
@@ -157,14 +159,17 @@ public class SigningHistoryController {
     ) throws IOException {
         var entity = histories.findByIdAndUserId(id, actor.id())
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy mục lịch sử."));
-        if (entity.getMinioKey() == null || entity.getMinioKey().isBlank()) {
+        String objectKey = entity.getFileId() != null
+                ? personal.getReadablePersonalFile(actor.id(), entity.getFileId()).getMinioKey()
+                : entity.getMinioKey();
+        if (objectKey == null || objectKey.isBlank()) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "Mục lịch sử này không có tệp lưu trữ.");
         }
         String downloadName = (requestedName != null && !requestedName.isBlank())
                 ? sanitizeFilename(requestedName)
                 : entity.getFilename();
 
-        try (var stream = storage.openObject(entity.getMinioKey())) {
+        try (var stream = storage.openObject(objectKey)) {
             response.setHeader("Cache-Control", "private, no-store");
             response.setHeader("Content-Disposition", ContentDisposition.attachment()
                     .filename(downloadName, StandardCharsets.UTF_8).build().toString());

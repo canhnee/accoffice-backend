@@ -6,6 +6,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
@@ -111,6 +115,36 @@ public class StorageCleanupJob {
                     .param(objectKey)
                     .param(delayHours)
                     .update();
+        }
+    }
+
+    public void enqueueCleanupInNewTx(String objectKey, int delayHours) {
+        if (objectKey == null || objectKey.isBlank()) {
+            return;
+        }
+        PlatformTransactionManager tm = tx.getTransactionManager();
+        if (tm != null) {
+            TransactionTemplate requiresNew = new TransactionTemplate(tm);
+            requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            requiresNew.executeWithoutResult(status -> enqueueCleanup(objectKey, delayHours));
+        } else {
+            enqueueCleanup(objectKey, delayHours);
+        }
+    }
+
+    public void enqueueCleanupOnRollback(String objectKey) {
+        if (objectKey == null || objectKey.isBlank()) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        enqueueCleanupInNewTx(objectKey, 0);
+                    }
+                }
+            });
         }
     }
 }

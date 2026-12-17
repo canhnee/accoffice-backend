@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -162,6 +163,7 @@ public class PublicationService {
 
         String targetKey = "library/" + UUID.randomUUID();
         adapter.copyObject(currentVer.getMinioKey(), targetKey);
+        cleanupJob.enqueueCleanupOnRollback(targetKey);
 
         try {
             StoredFile published = new StoredFile();
@@ -204,7 +206,9 @@ public class PublicationService {
                     "#" + pr.getId() + " → #" + published.getId() + " (" + published.getName() + ")", ip));
             return pr;
         } catch (RuntimeException ex) {
-            cleanupJob.enqueueCleanup(targetKey, 0);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                cleanupJob.enqueueCleanupInNewTx(targetKey, 0);
+            }
             throw ex;
         }
     }

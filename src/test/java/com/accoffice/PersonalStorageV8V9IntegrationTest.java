@@ -17,19 +17,24 @@ import com.accoffice.storage.TransferService;
 import com.accoffice.storage.model.StorageQuota;
 import com.accoffice.storage.repository.StorageQuotaRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +65,7 @@ class PersonalStorageV8V9IntegrationTest {
     @Autowired PublicationService publications;
     @Autowired TransferService transfers;
     @Autowired JdbcClient db;
+    @Autowired DataSource dataSource;
     @MockBean MinioStorageAdapter adapter;
 
     private User seedUser(String username, UserRole role) {
@@ -349,5 +355,272 @@ class PersonalStorageV8V9IntegrationTest {
 
         // Clean up the published SHARED file in phanmem so sibling tests see a clean company library
         files.deleteById(approved.getTargetFileId());
+    }
+
+    @Test
+    void purgeFailureKeepsPurgingStatusAndNeverReturns401AndRetriesIdempotently() throws Exception {
+        User an = seedUser("purge_an", UserRole.USER);
+        String anTok = login("purge_an");
+        var saved = personal.saveBytesToPersonal(an.getId(), null, "locked-purge.pdf", "application/pdf",
+                new byte[256], "PERMANENT", "LIB", "RENAME", null, null);
+        personal.moveToTrash(an.getId(), new PersonalStorageService.TrashMoveRequest(List.of(saved.id()), null));
+
+        db.sql("CREATE TABLE IF NOT EXISTS test_purge_blocker (id BIGSERIAL PRIMARY KEY, file_id BIGINT NOT NULL REFERENCES files(id))").update();
+        db.sql("INSERT INTO test_purge_blocker(file_id) VALUES (?)").param(saved.id()).update();
+        try {
+            // DB delete fails after MinIO delete -> must return 409 (never 401), keep PURGING, and not decrement quota
+            http.perform(delete("/api/me/trash/" + saved.id()).header("Authorization", "Bearer " + anTok))
+                    .andExpect(status().isConflict());
+
+            verify(adapter, atLeastOnce()).deleteObject(anyString());
+            assertEquals("PURGING", files.findById(saved.id()).orElseThrow().getStatus());
+            assertEquals(256L, personal.getQuotaSummary(an.getId()).usedBytes());
+
+            // Restore and update must not touch PURGING files
+            http.perform(post("/api/me/trash/" + saved.id() + "/restore?type=FILE")
+                            .header("Authorization", "Bearer " + anTok))
+                    .andExpect(status().isNotFound());
+            http.perform(patch("/api/me/files/" + saved.id())
+                            .header("Authorization", "Bearer " + anTok)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"name\":\"revived.pdf\"}"))
+                    .andExpect(status().isConflict());
+        } finally {
+            db.sql("DROP TABLE IF EXISTS test_purge_blocker").update();
+        }
+
+        // Retry purge succeeds, decrements quota ONCE, and second call returns 404
+        http.perform(delete("/api/me/trash/" + saved.id()).header("Authorization", "Bearer " + anTok))
+                .andExpect(status().isOk());
+        assertFalse(files.findById(saved.id()).isPresent());
+        assertEquals(0L, personal.getQuotaSummary(an.getId()).usedBytes());
+
+        http.perform(delete("/api/me/trash/" + saved.id()).header("Authorization", "Bearer " + anTok))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void saveRollbackAfterPutBytesQueuesLibraryCleanup() {
+        User an = seedUser("rb_an", UserRole.USER);
+        db.sql("ALTER TABLE files ADD CONSTRAINT chk_test_reject_draft CHECK (name <> 'forbidden-draft.draft.json')").update();
+        try {
+            assertThrows(DataIntegrityViolationException.class, () ->
+                    personal.saveBytesToPersonal(an.getId(), null, "forbidden-draft.draft.json", "application/json",
+                            "{}".getBytes(StandardCharsets.UTF_8), "PERMANENT", "DOC_DRAFT", "RENAME", null, null));
+
+            assertEquals(0L, db.sql("SELECT COUNT(*) FROM files WHERE owner_id = ? AND name = 'forbidden-draft.draft.json'")
+                    .param(an.getId()).query(Long.class).single());
+            Long queued = db.sql("SELECT COUNT(*) FROM library_cleanup WHERE object_key LIKE ?")
+                    .param("users/" + an.getId() + "/objects/%").query(Long.class).single();
+            assertTrue(queued >= 1L);
+        } finally {
+            db.sql("ALTER TABLE files DROP CONSTRAINT IF EXISTS chk_test_reject_draft").update();
+        }
+    }
+
+    @Test
+    void uploadSessionCompletedFileIdAfterTransferReturns404ToOldOwner() {
+        User admin = seedUser("xfer_admin", UserRole.ADMIN);
+        User an = seedUser("xfer_an", UserRole.USER);
+        User binh = seedUser("xfer_binh", UserRole.USER);
+
+        when(adapter.presignPutUrl(anyString(), anyInt())).thenReturn("http://minio.test/presigned");
+        when(adapter.verifyAndCopy(anyString(), anyString(), anyLong()))
+                .thenReturn(new MinioStorageAdapter.ObjectStat(128L, "etag"));
+
+        var session = personal.createUploadSession(an.getId(),
+                new PersonalStorageService.CreateUploadRequest(null, "handover.pdf", "application/pdf", 128L, "PERMANENT", "LIB", "RENAME"),
+                "idem-xfer-upload");
+        var completed = personal.completeUpload(an.getId(), session.uploadId());
+        var savedDirect = personal.saveBytesToPersonal(an.getId(), null, "direct-handover.pdf", "application/pdf",
+                new byte[64], "PERMANENT", "LIB", "RENAME", "idem-xfer-direct", null);
+
+        var preview = transfers.preview(new TransferService.TransferPreviewReq(an.getId(), binh.getId(),
+                List.of(completed.id(), savedDirect.id()), "Handover"));
+        var res = transfers.confirm(admin.getId(),
+                new TransferService.TransferConfirmReq(preview.previewToken(), null, false, "Handover"), "127.0.0.1");
+        assertEquals("COMPLETED", res.status());
+
+        // Old owner retrying idempotent createUploadSession, completeUpload, or saveBytesToPersonal gets 404
+        BusinessException exCreate = assertThrows(BusinessException.class, () ->
+                personal.createUploadSession(an.getId(),
+                        new PersonalStorageService.CreateUploadRequest(null, "handover.pdf", "application/pdf", 128L, "PERMANENT", "LIB", "RENAME"),
+                        "idem-xfer-upload"));
+        assertEquals(ErrorCode.NOT_FOUND, exCreate.getErrorCode());
+
+        BusinessException exComplete = assertThrows(BusinessException.class, () ->
+                personal.completeUpload(an.getId(), session.uploadId()));
+        assertEquals(ErrorCode.NOT_FOUND, exComplete.getErrorCode());
+
+        BusinessException exSave = assertThrows(BusinessException.class, () ->
+                personal.saveBytesToPersonal(an.getId(), null, "direct-handover.pdf", "application/pdf",
+                        new byte[64], "PERMANENT", "LIB", "RENAME", "idem-xfer-direct", null));
+        assertEquals(ErrorCode.NOT_FOUND, exSave.getErrorCode());
+
+        assertEquals(binh.getId(), personal.getReadablePersonalFile(binh.getId(), completed.id()).getOwnerId());
+    }
+
+    @Test
+    void listFilesRootVsAllFoldersAndGeneratedPagination() {
+        User an = seedUser("page_an", UserRole.USER);
+        var folder = personal.createFolder(an.getId(), null, "SubFolder");
+
+        personal.saveBytesToPersonal(an.getId(), null, "root-lib.pdf", "application/pdf",
+                new byte[10], "PERMANENT", "LIB", "RENAME", null, null);
+        personal.saveBytesToPersonal(an.getId(), null, "root-doc.pdf", "application/pdf",
+                new byte[10], "PERMANENT", "DOC", "RENAME", null, null);
+        for (int i = 1; i <= 23; i++) {
+            personal.saveBytesToPersonal(an.getId(), folder.id(), "signed-" + i + ".pdf", "application/pdf",
+                    new byte[10], "PERMANENT", "SIGN", "RENAME", null, null);
+        }
+
+        var rootPage = personal.listFiles(an.getId(), 0L, null, null, null, 0, 50);
+        assertEquals(2L, rootPage.totalElements());
+
+        var allPage = personal.listFiles(an.getId(), null, null, null, null, 0, 50);
+        assertEquals(25L, allPage.totalElements());
+
+        var genPage0 = personal.listFiles(an.getId(), null, null, "GENERATED", null, 0, 10);
+        assertEquals(24L, genPage0.totalElements());
+        assertEquals(3, genPage0.totalPages());
+        assertEquals(10, genPage0.items().size());
+
+        var genPage2 = personal.listFiles(an.getId(), null, null, "GENERATED", null, 2, 10);
+        assertEquals(4, genPage2.items().size());
+    }
+
+    @Test
+    void restoreFolderOnlyRestoresSameBatchAndMatchingTree() throws InterruptedException {
+        User an = seedUser("batch_an", UserRole.USER);
+        var docs1 = personal.createFolder(an.getId(), null, "Docs");
+        var fileA = personal.saveBytesToPersonal(an.getId(), docs1.id(), "A.pdf", "application/pdf",
+                new byte[10], "PERMANENT", "LIB", "RENAME", null, null);
+        var fileB = personal.saveBytesToPersonal(an.getId(), docs1.id(), "B.pdf", "application/pdf",
+                new byte[10], "PERMANENT", "LIB", "RENAME", null, null);
+
+        // Delete A individually first
+        personal.moveToTrash(an.getId(), new PersonalStorageService.TrashMoveRequest(List.of(fileA.id()), null));
+        Thread.sleep(10);
+
+        // Then delete folder Docs (which trashes B in a separate batch)
+        personal.moveToTrash(an.getId(), new PersonalStorageService.TrashMoveRequest(null, List.of(docs1.id())));
+        Thread.sleep(10);
+
+        // Create a second folder with the same name/path and delete it later
+        var docs2 = personal.createFolder(an.getId(), null, "Docs");
+        var fileC = personal.saveBytesToPersonal(an.getId(), docs2.id(), "C.pdf", "application/pdf",
+                new byte[10], "PERMANENT", "LIB", "RENAME", null, null);
+        personal.moveToTrash(an.getId(), new PersonalStorageService.TrashMoveRequest(null, List.of(docs2.id())));
+
+        // Restoring docs1 must restore ONLY B, leaving A and C in TRASH
+        personal.restoreFromTrash(an.getId(), "FOLDER", docs1.id(), new PersonalStorageService.RestoreRequest(null, false, "RENAME"));
+        assertEquals("READY", files.findById(fileB.id()).orElseThrow().getStatus());
+        assertEquals("TRASH", files.findById(fileA.id()).orElseThrow().getStatus());
+        assertEquals("TRASH", files.findById(fileC.id()).orElseThrow().getStatus());
+    }
+
+    @Test
+    void realV6ToV7LegacyWriteV7ToV8V9MigrationPathTest() throws Exception {
+        String schema = "test_mig_v6_v9";
+        try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+            st.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+            st.execute("CREATE SCHEMA " + schema);
+        }
+
+        try {
+            Flyway.configure()
+                    .dataSource(dataSource)
+                    .schemas(schema)
+                    .locations("classpath:db/migration")
+                    .target("6")
+                    .load()
+                    .migrate();
+
+            try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+                st.execute("SET search_path TO " + schema);
+                try {
+                    st.execute("""
+                            INSERT INTO users(username, email, password_hash, full_name, role, active)
+                            VALUES ('v6user', 'v6@example.org', 'hash', 'V6 User', 'USER', true)
+                            """);
+                    st.execute("""
+                            INSERT INTO files(section, prefix_path, name, mime, size, minio_key, is_internal, ready, created_by)
+                            VALUES ('phanmem', '', 'v6-internal.zip', 'application/zip', 100, 'library/v6-1', true, true, 1),
+                                   ('bieumau', 'VCB', 'v6-uploading.pdf', 'application/pdf', 200, 'staging/v6-2', false, false, 1)
+                            """);
+                    st.execute("""
+                            INSERT INTO templates(name, minio_key, created_by)
+                            VALUES ('Mau V6', 'templates/v6-tpl.docx', 1)
+                            """);
+                } finally {
+                    st.execute("RESET search_path");
+                }
+            }
+
+            // Migrate V6 -> V7
+            Flyway.configure()
+                    .dataSource(dataSource)
+                    .schemas(schema)
+                    .locations("classpath:db/migration")
+                    .target("7")
+                    .load()
+                    .migrate();
+
+            try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+                st.execute("SET search_path TO " + schema);
+                try {
+                    var rs = st.executeQuery("SELECT scope, status FROM files WHERE minio_key = 'library/v6-1'");
+                    assertTrue(rs.next());
+                    assertEquals("INTERNAL", rs.getString("scope"));
+                    assertEquals("READY", rs.getString("status"));
+
+                    // Legacy V6-style write on V7 schema must be synchronized by trg_sync_files_legacy_columns
+                    st.execute("""
+                            INSERT INTO files(section, prefix_path, name, mime, size, minio_key, is_internal, ready, created_by)
+                            VALUES ('phanmem', '', 'legacy-write.zip', 'application/zip', 50, 'library/v7-legacy', true, false, 1)
+                            """);
+                    var rs2 = st.executeQuery("SELECT scope, status FROM files WHERE minio_key = 'library/v7-legacy'");
+                    assertTrue(rs2.next());
+                    assertEquals("INTERNAL", rs2.getString("scope"));
+                    assertEquals("UPLOADING", rs2.getString("status"));
+
+                    st.execute("UPDATE files SET is_internal = false, ready = true WHERE minio_key = 'library/v7-legacy'");
+                    var rs3 = st.executeQuery("SELECT scope, status FROM files WHERE minio_key = 'library/v7-legacy'");
+                    assertTrue(rs3.next());
+                    assertEquals("SHARED", rs3.getString("scope"));
+                    assertEquals("READY", rs3.getString("status"));
+                } finally {
+                    st.execute("RESET search_path");
+                }
+            }
+
+            // Migrate V7 -> V8 -> V9
+            Flyway.configure()
+                    .dataSource(dataSource)
+                    .schemas(schema)
+                    .locations("classpath:db/migration")
+                    .target("9")
+                    .load()
+                    .migrate();
+
+            try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+                st.execute("SET search_path TO " + schema);
+                try {
+                    var rsVer = st.executeQuery("SELECT COUNT(*) FROM file_versions");
+                    assertTrue(rsVer.next());
+                    assertTrue(rsVer.getLong(1) >= 2L);
+
+                    var rsQuota = st.executeQuery("SELECT COUNT(*) FROM storage_quotas");
+                    assertTrue(rsQuota.next());
+                    assertEquals(1L, rsQuota.getLong(1));
+                } finally {
+                    st.execute("RESET search_path");
+                }
+            }
+        } finally {
+            try (Connection c = dataSource.getConnection(); Statement st = c.createStatement()) {
+                st.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+            }
+        }
     }
 }

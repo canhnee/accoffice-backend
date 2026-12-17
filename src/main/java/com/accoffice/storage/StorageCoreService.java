@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -60,6 +61,7 @@ public class StorageCoreService {
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 "Không lưu được mẫu Word."
         );
+        cleanupJob.enqueueCleanupOnRollback(key);
         try {
             var file = new StoredFile();
             file.setSection("templates");
@@ -81,7 +83,9 @@ public class StorageCoreService {
             file.setCreatedBy(createdBy);
             return files.saveAndFlush(file);
         } catch (RuntimeException ex) {
-            adapter.deleteObject(key);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                cleanupJob.enqueueCleanupInNewTx(key, 0);
+            }
             throw ex;
         }
     }

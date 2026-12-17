@@ -25,19 +25,23 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -242,8 +246,13 @@ public class PersonalStorageService {
             }
         }
         if (sourceModule != null && !sourceModule.isBlank()) {
-            where.append(" AND f.source_module = ?");
-            params.add(sourceModule.toUpperCase(Locale.ROOT));
+            String normalizedSource = sourceModule.strip().toUpperCase(Locale.ROOT);
+            if ("GENERATED".equals(normalizedSource)) {
+                where.append(" AND f.source_module IN ('DOC', 'SIGN', 'INV')");
+            } else {
+                where.append(" AND f.source_module = ?");
+                params.add(normalizedSource);
+            }
         }
         if (q != null && !q.isBlank()) {
             String escaped = q.strip().toLowerCase(Locale.ROOT)
@@ -300,10 +309,9 @@ public class PersonalStorageService {
             var existing = uploadSessions.findByUserIdAndIdempotencyKey(userId, idempotencyKey.strip());
             if (existing.isPresent()) {
                 UploadSession s = existing.get();
-                if ("COMPLETED".equals(s.getStatus()) && s.getCompletedFileId() != null) {
-                    PersonalFileDto dto = files.findById(s.getCompletedFileId())
-                            .map(this::toFileDto).orElse(null);
-                    return new UploadSessionResponse(s.getId(), null, s.getCompletedFileId(), s.getExpiresAt(), true, dto);
+                if ("COMPLETED".equals(s.getStatus())) {
+                    StoredFile completed = getOwnedCompletedFileOrThrow(userId, s.getCompletedFileId());
+                    return new UploadSessionResponse(s.getId(), null, completed.getId(), s.getExpiresAt(), true, toFileDto(completed));
                 }
                 if ("RESERVED".equals(s.getStatus())) {
                     return new UploadSessionResponse(s.getId(), adapter.presignPutUrl(s.getStagingKey(), 30),
@@ -388,6 +396,7 @@ public class PersonalStorageService {
         quotas.save(quota);
 
         cleanupJob.enqueueCleanup(stagingKey, 24);
+        cleanupJob.enqueueCleanupOnRollback(stagingKey);
         String url = adapter.presignPutUrl(stagingKey, 30);
         return new UploadSessionResponse(uploadId, url, pendingFile.getId(), expiresAt, false, null);
     }
@@ -398,8 +407,7 @@ public class PersonalStorageService {
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy phiên tải lên."));
 
         if ("COMPLETED".equals(session.getStatus())) {
-            StoredFile completed = files.findById(session.getCompletedFileId())
-                    .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Tệp không còn tồn tại."));
+            StoredFile completed = getOwnedCompletedFileOrThrow(userId, session.getCompletedFileId());
             return toFileDto(completed);
         }
         if (!"RESERVED".equals(session.getStatus())) {
@@ -415,11 +423,8 @@ public class PersonalStorageService {
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy tệp đang tải."));
 
         String finalKey = "users/" + userId + "/objects/" + UUID.randomUUID();
-        try {
-            adapter.verifyAndCopy(session.getStagingKey(), finalKey, session.getExpectedSize());
-        } catch (RuntimeException ex) {
-            throw ex;
-        }
+        adapter.verifyAndCopy(session.getStagingKey(), finalKey, session.getExpectedSize());
+        cleanupJob.enqueueCleanupOnRollback(finalKey);
 
         try {
             String resolvedName = resolveFileName(userId, file.getFolderId(), file.getName(), session.getConflictPolicy(), file.getId());
@@ -459,7 +464,9 @@ public class PersonalStorageService {
 
             return toFileDto(file);
         } catch (RuntimeException ex) {
-            cleanupJob.enqueueCleanup(finalKey, 0);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                cleanupJob.enqueueCleanupInNewTx(finalKey, 0);
+            }
             throw ex;
         }
     }
@@ -569,7 +576,7 @@ public class PersonalStorageService {
 
     @Transactional
     public Map<String, Integer> moveToTrash(Long userId, TrashMoveRequest req) {
-        OffsetDateTime now = OffsetDateTime.now();
+        OffsetDateTime now = OffsetDateTime.now().truncatedTo(ChronoUnit.MICROS);
         OffsetDateTime purgeAfter = now.plusDays(30);
         int movedFiles = 0;
         int movedFolders = 0;
@@ -662,10 +669,14 @@ public class PersonalStorageService {
             String oldPath = root.getPath();
             String newPath = parentPath.isEmpty() ? nextName : parentPath + "/" + nextName;
 
+            OffsetDateTime batchDeletedAt = root.getDeletedAt();
             List<PersonalFolder> subtree = new ArrayList<>();
             subtree.add(root);
             subtree.addAll(folders.findByOwnerIdAndScopeAndPathStartingWith(userId, "PERSONAL", oldPath + "/")
-                    .stream().filter(d -> "TRASH".equals(d.getStatus())).toList());
+                    .stream()
+                    .filter(d -> "TRASH".equals(d.getStatus()))
+                    .filter(d -> batchDeletedAt == null || Objects.equals(d.getDeletedAt(), batchDeletedAt))
+                    .toList());
 
             root.setParentId(targetParentId);
             root.setName(nextName);
@@ -678,9 +689,23 @@ public class PersonalStorageService {
                 folders.save(d);
             }
             List<Long> folderIds = subtree.stream().map(PersonalFolder::getId).toList();
-            List<Long> fileIds = db.sql("""
-                    SELECT id FROM files WHERE owner_id = ? AND scope = 'PERSONAL' AND status = 'TRASH' AND folder_id = ANY(?)
-                    """).param(userId).param(folderIds.toArray(Long[]::new)).query(Long.class).list();
+            List<Long> fileIds;
+            if (batchDeletedAt != null) {
+                fileIds = db.sql("""
+                        SELECT id FROM files
+                        WHERE owner_id = ? AND scope = 'PERSONAL' AND status = 'TRASH'
+                          AND folder_id = ANY(?)
+                          AND deleted_at = ?
+                          AND (purge_after IS NULL OR purge_after >= ?)
+                        """).param(userId).param(folderIds.toArray(Long[]::new)).param(batchDeletedAt).param(now).query(Long.class).list();
+            } else {
+                fileIds = db.sql("""
+                        SELECT id FROM files
+                        WHERE owner_id = ? AND scope = 'PERSONAL' AND status = 'TRASH'
+                          AND folder_id = ANY(?)
+                          AND (purge_after IS NULL OR purge_after >= ?)
+                        """).param(userId).param(folderIds.toArray(Long[]::new)).param(now).query(Long.class).list();
+            }
             for (Long fid : fileIds) {
                 files.findLockedById(fid).ifPresent(f -> {
                     f.setName(resolveFileName(userId, f.getFolderId(), f.getName(), policy, f.getId()));
@@ -734,40 +759,67 @@ public class PersonalStorageService {
         throw new BusinessException(ErrorCode.CONFLICT, "Thư mục cha ban đầu không còn tồn tại. Vui lòng chọn thư mục đích mới.");
     }
 
-    @Transactional
+    private record PurgeTarget(Long fileId, String name, long size, Set<String> minioKeys) {}
+
     public long purgeFilePermanent(Long userId, Long fileId) {
-        StoredFile file = files.findLockedById(fileId)
-                .filter(f -> "PERSONAL".equals(f.getScope()) && userId.equals(f.getOwnerId()))
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy tệp."));
-        if (!"TRASH".equals(file.getStatus()) && !"TEMPORARY".equals(file.getStatus()) && !"PURGING".equals(file.getStatus())) {
-            throw new BusinessException(ErrorCode.CONFLICT, "Chỉ có thể xóa vĩnh viễn tệp trong thùng rác hoặc tệp tạm.");
+        TransactionTemplate requiresNew = new TransactionTemplate(txManager);
+        requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+
+        PurgeTarget target = requiresNew.execute(status -> {
+            StoredFile file = files.findLockedById(fileId)
+                    .filter(f -> "PERSONAL".equals(f.getScope()) && userId.equals(f.getOwnerId()))
+                    .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy tệp."));
+            if (!"TRASH".equals(file.getStatus()) && !"TEMPORARY".equals(file.getStatus()) && !"PURGING".equals(file.getStatus())) {
+                throw new BusinessException(ErrorCode.CONFLICT, "Chỉ có thể xóa vĩnh viễn tệp trong thùng rác hoặc tệp tạm.");
+            }
+            ensureNoOpenWorkflow(file.getId());
+
+            file.setStatus("PURGING");
+            file.setReady(false);
+            files.saveAndFlush(file);
+
+            Set<String> keys = new LinkedHashSet<>();
+            for (FileVersion v : versions.findByFileIdOrderByVersionNoAsc(file.getId())) {
+                if (v.getMinioKey() != null && !v.getMinioKey().isBlank()) {
+                    keys.add(v.getMinioKey());
+                }
+            }
+            if (file.getMinioKey() != null && !file.getMinioKey().isBlank()) {
+                keys.add(file.getMinioKey());
+            }
+            return new PurgeTarget(file.getId(), file.getName(), file.getSize(), keys);
+        });
+
+        if (target == null) {
+            return 0L;
         }
-        ensureNoOpenWorkflow(file.getId());
 
-        file.setStatus("PURGING");
-        file.setReady(false);
-        files.saveAndFlush(file);
-
-        List<FileVersion> vers = versions.findByFileIdOrderByVersionNoAsc(file.getId());
-        for (FileVersion v : vers) {
-            adapter.deleteObject(v.getMinioKey());
-        }
-        if (file.getMinioKey() != null && !file.getMinioKey().isBlank()) {
-            adapter.deleteObject(file.getMinioKey());
+        for (String key : target.minioKeys()) {
+            adapter.deleteObject(key);
         }
 
-        long freed = file.getSize();
-        long deletedFileId = file.getId();
-        String deletedName = file.getName();
-        StorageQuota quota = ensureQuotaLocked(userId);
-        quota.setUsedBytes(Math.max(0L, quota.getUsedBytes() - freed));
-        quota.setUpdatedAt(OffsetDateTime.now());
-        quotas.save(quota);
+        Long freedResult = requiresNew.execute(status -> {
+            StoredFile managed = files.findLockedById(target.fileId())
+                    .filter(f -> "PERSONAL".equals(f.getScope()) && userId.equals(f.getOwnerId()))
+                    .orElse(null);
+            if (managed == null || !"PURGING".equals(managed.getStatus())) {
+                return 0L;
+            }
+            long freed = managed.getSize();
+            long deletedFileId = managed.getId();
+            String deletedName = managed.getName();
 
-        files.delete(file);
-        files.flush();
-        recordEvent(null, userId, "PURGED", Map.of("deletedFileId", deletedFileId, "name", deletedName, "freedBytes", freed));
-        return freed;
+            StorageQuota quota = ensureQuotaLocked(userId);
+            quota.setUsedBytes(Math.max(0L, quota.getUsedBytes() - freed));
+            quota.setUpdatedAt(OffsetDateTime.now());
+            quotas.save(quota);
+
+            files.delete(managed);
+            files.flush();
+            recordEvent(null, userId, "PURGED", Map.of("deletedFileId", deletedFileId, "name", deletedName, "freedBytes", freed));
+            return freed;
+        });
+        return freedResult != null ? freedResult : 0L;
     }
 
     @Transactional
@@ -820,16 +872,13 @@ public class PersonalStorageService {
             throw new BusinessException(ErrorCode.CONFLICT, "Phạm vi tệp cần dọn đã thay đổi. Vui lòng xem trước lại trước khi xác nhận.");
         }
 
-        TransactionTemplate requiresNew = new TransactionTemplate(txManager);
-        requiresNew.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-
         int deleted = 0;
         long actualFreed = 0L;
         List<Long> failed = new ArrayList<>();
         for (CleanupPreviewItem item : currentItems) {
             try {
-                Long freed = requiresNew.execute(status -> purgeFilePermanent(userId, item.fileId()));
-                actualFreed += freed != null ? freed : 0L;
+                long freed = purgeFilePermanent(userId, item.fileId());
+                actualFreed += freed;
                 deleted++;
             } catch (RuntimeException ex) {
                 org.slf4j.LoggerFactory.getLogger(PersonalStorageService.class)
@@ -841,7 +890,6 @@ public class PersonalStorageService {
     }
 
     @Scheduled(fixedDelay = 3600000)
-    @Transactional
     public int autoPurgeExpiredIfEnabled() {
         if (!autoPurgeEnabled) {
             return 0;
@@ -859,7 +907,10 @@ public class PersonalStorageService {
             try {
                 purgeFilePermanent((Long) row[1], (Long) row[0]);
                 count++;
-            } catch (RuntimeException ignored) {}
+            } catch (RuntimeException ex) {
+                org.slf4j.LoggerFactory.getLogger(PersonalStorageService.class)
+                        .warn("Tự động dọn tệp #{} thất bại: {}", row[0], ex.getMessage());
+            }
         }
         return count;
     }
@@ -871,10 +922,9 @@ public class PersonalStorageService {
     ) {
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             var existing = uploadSessions.findByUserIdAndIdempotencyKey(userId, idempotencyKey.strip());
-            if (existing.isPresent() && "COMPLETED".equals(existing.get().getStatus()) && existing.get().getCompletedFileId() != null) {
-                return files.findById(existing.get().getCompletedFileId())
-                        .map(this::toFileDto)
-                        .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Tệp đã lưu không còn tồn tại."));
+            if (existing.isPresent() && "COMPLETED".equals(existing.get().getStatus())) {
+                StoredFile completed = getOwnedCompletedFileOrThrow(userId, existing.get().getCompletedFileId());
+                return toFileDto(completed);
             }
         }
         if (folderId != null) {
@@ -902,6 +952,7 @@ public class PersonalStorageService {
         String key = "users/" + userId + "/objects/" + UUID.randomUUID();
 
         adapter.putBytes(key, data, mime, "Không thể lưu tệp vào kho cá nhân.");
+        cleanupJob.enqueueCleanupOnRollback(key);
         try {
             StoredFile file = new StoredFile();
             file.setSection("personal");
@@ -961,7 +1012,9 @@ public class PersonalStorageService {
             recordEvent(file.getId(), userId, "SAVE_FROM_" + sourceModule, Map.of("size", data.length));
             return toFileDto(file);
         } catch (RuntimeException ex) {
-            cleanupJob.enqueueCleanup(key, 0);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                cleanupJob.enqueueCleanupInNewTx(key, 0);
+            }
             throw ex;
         }
     }
@@ -989,6 +1042,7 @@ public class PersonalStorageService {
             }
             String nextKey = "users/" + userId + "/objects/" + UUID.randomUUID();
             adapter.putBytes(nextKey, bytes, "application/json", "Không lưu được bản nháp.");
+            cleanupJob.enqueueCleanupOnRollback(nextKey);
             String oldKey = existing.getMinioKey();
             int nextVer = existing.getCurrentVersion() + 1;
             existing.setName(resolveFileName(userId, existing.getFolderId(), fileName, "RENAME", existing.getId()));
@@ -1139,9 +1193,23 @@ public class PersonalStorageService {
                 f.getUpdatedAt(), f.getDeletedAt(), f.getPurgeAfter());
     }
 
+    private StoredFile getOwnedCompletedFileOrThrow(Long userId, Long completedFileId) {
+        if (completedFileId == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "Tệp không còn tồn tại.");
+        }
+        return files.findById(completedFileId)
+                .filter(f -> "PERSONAL".equals(f.getScope())
+                        && userId.equals(f.getOwnerId())
+                        && ("READY".equals(f.getStatus()) || "TEMPORARY".equals(f.getStatus())))
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Tệp không còn tồn tại."));
+    }
+
     public PersonalFileDto toFileDto(StoredFile f) {
         String folderPath = f.getFolderId() == null ? "" :
-                folders.findById(f.getFolderId()).map(PersonalFolder::getPath).orElse("");
+                folders.findById(f.getFolderId())
+                        .filter(d -> f.getOwnerId() == null || f.getOwnerId().equals(d.getOwnerId()))
+                        .map(PersonalFolder::getPath)
+                        .orElse("");
         return new PersonalFileDto(
                 f.getId(), f.getFolderId(), folderPath, f.getName(), f.getMime(), f.getSize(),
                 f.getStatus(), f.getCurrentVersion(), f.getSourceModule(), f.getMetadataJson(),

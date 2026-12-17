@@ -25,6 +25,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
@@ -292,6 +293,7 @@ public class TransferService {
         String oldKey = file.getMinioKey();
         String newKey = "users/" + tr.getToUserId() + "/objects/" + UUID.randomUUID();
         adapter.copyObject(oldKey, newKey);
+        cleanupJob.enqueueCleanupOnRollback(newKey);
 
         try {
             String resolvedName = personal.resolveFileName(tr.getToUserId(), destFolderId, file.getName(), "RENAME", file.getId());
@@ -326,7 +328,9 @@ public class TransferService {
                     "reason", tr.getReason()
             ));
         } catch (RuntimeException ex) {
-            cleanupJob.enqueueCleanup(newKey, 0);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                cleanupJob.enqueueCleanupInNewTx(newKey, 0);
+            }
             throw ex;
         }
     }

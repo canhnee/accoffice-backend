@@ -12,33 +12,191 @@ import com.accoffice.library.dto.response.PresignUploadResponse;
 import com.accoffice.library.model.StoredFile;
 import com.accoffice.library.repository.StoredFileRepository;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import java.text.Normalizer;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
 public class FileService {
+    private static final Logger log = LoggerFactory.getLogger(FileService.class);
+    private static final String VN_ACCENTED =
+            "áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđ";
+    private static final String VN_PLAIN =
+            "aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyyd";
+
     private final StoredFileRepository files;
     private final MinioStorageService storage;
     private final ApplicationEventPublisher events;
     private final JdbcClient db;
     private final BankDirectory banks;
+    private final TransactionTemplate tx;
 
     private FileItemResponse item(StoredFile f) {
         return new FileItemResponse(f.getId(), f.getSection(), f.getPrefixPath(), f.getName(),
                 f.getMime(), f.getSize(), f.isInternal(), f.getCreatedAt());
     }
 
+    public record FilePageResponse(List<FileItemResponse> items, long totalElements, int totalPages,
+                                   long totalSize, long branchCount) {}
+
     public List<FileItemResponse> listBySection(String section, UserPrincipal actor) {
         return files.findBySectionAndReadyTrueOrderByPrefixPathAscNameAsc(section).stream()
                 .filter(f -> !f.isInternal() || "ADMIN".equals(actor.role())).map(this::item).toList();
+    }
+
+    public List<String> listFolders(String section, Boolean internal, UserPrincipal actor) {
+        boolean isAdmin = "ADMIN".equals(actor.role());
+        if (Boolean.TRUE.equals(internal) && !isAdmin) return List.of();
+        StringBuilder sql = new StringBuilder(
+                "SELECT DISTINCT prefix_path FROM files WHERE ready = TRUE AND prefix_path <> ''");
+        List<Object> params = new ArrayList<>();
+        if (section != null && !section.isBlank() && !"all".equals(section)) {
+            sql.append(" AND section = ?");
+            params.add(section);
+        }
+        if (internal != null) {
+            sql.append(" AND is_internal = ?");
+            params.add(internal);
+        } else if (!isAdmin) {
+            sql.append(" AND is_internal = FALSE");
+        }
+        sql.append(" ORDER BY prefix_path ASC");
+        var spec = db.sql(sql.toString());
+        for (Object p : params) spec = spec.param(p);
+        List<String> raw = spec.query(String.class).list();
+        Set<String> allPaths = new LinkedHashSet<>();
+        for (String path : raw) {
+            String[] parts = path.split("/");
+            StringBuilder cur = new StringBuilder();
+            for (String part : parts) {
+                if (part.isEmpty()) continue;
+                if (!cur.isEmpty()) cur.append('/');
+                cur.append(part);
+                allPaths.add(cur.toString());
+            }
+        }
+        return new ArrayList<>(allPaths);
+    }
+
+    private static String fold(String input) {
+        if (input == null) return "";
+        return Normalizer.normalize(input, Normalizer.Form.NFD)
+                .replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
+                .replace('đ', 'd').replace('Đ', 'D')
+                .toLowerCase(Locale.ROOT).trim();
+    }
+
+    public FilePageResponse search(String section, Boolean internal, String folder, String q,
+                                   int page, int size, UserPrincipal actor) {
+        boolean isAdmin = "ADMIN".equals(actor.role());
+        if (Boolean.TRUE.equals(internal) && !isAdmin) {
+            return new FilePageResponse(List.of(), 0, 0, 0, 0);
+        }
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(size, 1), 100);
+        String cleanFolder = folder == null ? "" : folder.strip().replaceAll("^/+|/+$", "");
+        String cleanQ = q == null ? "" : q.strip();
+
+        StringBuilder where = new StringBuilder(" WHERE ready = TRUE");
+        List<Object> params = new ArrayList<>();
+
+        if (section != null && !section.isBlank() && !"all".equals(section)) {
+            where.append(" AND section = ?");
+            params.add(section);
+        }
+        if (internal != null) {
+            where.append(" AND is_internal = ?");
+            params.add(internal);
+        } else if (!isAdmin) {
+            where.append(" AND is_internal = FALSE");
+        }
+        if (!cleanFolder.isEmpty()) {
+            where.append(" AND (prefix_path = ? OR prefix_path LIKE ?)");
+            params.add(cleanFolder);
+            params.add(cleanFolder + "/%");
+        }
+        if (!cleanQ.isEmpty()) {
+            String foldedQ = fold(cleanQ);
+            String foldedLike = "%" + foldedQ + "%";
+            String nameFoldExpr = "translate(LOWER(name), '" + VN_ACCENTED + "', '" + VN_PLAIN + "')";
+            String pathFoldExpr = "translate(LOWER(prefix_path), '" + VN_ACCENTED + "', '" + VN_PLAIN + "')";
+            List<String> matchedBankCodes = banks.names.entrySet().stream()
+                    .filter(e -> fold(e.getKey() + " " + e.getValue()).contains(foldedQ))
+                    .map(java.util.Map.Entry::getKey)
+                    .toList();
+            if (matchedBankCodes.isEmpty()) {
+                where.append(" AND (").append(nameFoldExpr).append(" LIKE ? OR ").append(pathFoldExpr).append(" LIKE ?)");
+                params.add(foldedLike);
+                params.add(foldedLike);
+            } else {
+                String placeholders = String.join(",", java.util.Collections.nCopies(matchedBankCodes.size(), "?"));
+                where.append(" AND (").append(nameFoldExpr).append(" LIKE ? OR ").append(pathFoldExpr)
+                     .append(" LIKE ? OR (section = 'bieumau' AND prefix_path IN (")
+                     .append(placeholders).append(")))");
+                params.add(foldedLike);
+                params.add(foldedLike);
+                params.addAll(matchedBankCodes);
+            }
+        }
+
+        var countSpec = db.sql("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files" + where);
+        for (Object p : params) countSpec = countSpec.param(p);
+        long[] stats = countSpec.query((rs, rowNum) -> new long[]{rs.getLong(1), rs.getLong(2)}).single();
+        long totalElements = stats[0];
+        long totalSize = stats[1];
+        int totalPages = totalElements == 0 ? 0 : (int) Math.ceil((double) totalElements / safeSize);
+
+        long branchCount = 0;
+        if (!cleanFolder.isEmpty()) {
+            StringBuilder bSql = new StringBuilder(
+                    "SELECT COUNT(*) FROM files WHERE ready = TRUE AND section = 'phanmem' AND (prefix_path = ? OR prefix_path LIKE ?)");
+            List<Object> bParams = new ArrayList<>();
+            bParams.add(cleanFolder);
+            bParams.add(cleanFolder + "/%");
+            if (internal != null) {
+                bSql.append(" AND is_internal = ?");
+                bParams.add(internal);
+            } else if (!isAdmin) {
+                bSql.append(" AND is_internal = FALSE");
+            }
+            var bSpec = db.sql(bSql.toString());
+            for (Object p : bParams) bSpec = bSpec.param(p);
+            branchCount = bSpec.query(Long.class).single();
+        }
+
+        var listSpec = db.sql("""
+                SELECT id, section, prefix_path, name, mime, size, is_internal, created_at
+                FROM files""" + where + " ORDER BY prefix_path ASC, name ASC, id ASC LIMIT ? OFFSET ?");
+        for (Object p : params) listSpec = listSpec.param(p);
+        listSpec = listSpec.param(safeSize).param((long) safePage * safeSize);
+
+        List<FileItemResponse> items = listSpec.query((rs, rowNum) -> new FileItemResponse(
+                rs.getLong("id"),
+                rs.getString("section"),
+                rs.getString("prefix_path"),
+                rs.getString("name"),
+                rs.getString("mime"),
+                rs.getLong("size"),
+                rs.getBoolean("is_internal"),
+                rs.getObject("created_at", OffsetDateTime.class)
+        )).list();
+
+        return new FilePageResponse(items, totalElements, totalPages, totalSize, branchCount);
     }
 
     private void locate(StoredFile file, FileLocation input) {
@@ -155,18 +313,36 @@ public class FileService {
     }
 
     @Scheduled(fixedDelay = 300000)
-    @Transactional
     public void cleanup() {
-        for (var stale : files.findTop100ByReadyFalseAndCreatedAtBefore(OffsetDateTime.now().minusHours(2))) {
-            files.delete(stale);
-        }
-        var keys = db.sql("""
+        tx.executeWithoutResult(status -> {
+            for (var stale : files.findTop100ByReadyFalseAndCreatedAtBefore(OffsetDateTime.now().minusHours(2))) {
+                files.delete(stale);
+            }
+        });
+        List<String> keys = db.sql("""
                 SELECT object_key FROM library_cleanup WHERE remove_after <= now()
-                ORDER BY remove_after LIMIT 100 FOR UPDATE SKIP LOCKED
+                ORDER BY remove_after LIMIT 100
                 """).query(String.class).list();
         for (String key : keys) {
-            storage.deleteObject(key);
-            db.sql("DELETE FROM library_cleanup WHERE object_key=?").param(key).update();
+            boolean stillReferenced = Boolean.TRUE.equals(db.sql("""
+                    SELECT EXISTS(
+                        SELECT 1 FROM files
+                        WHERE minio_key = ? AND (ready = TRUE OR created_at > now() - interval '2 hours')
+                    )
+                    """).param(key).query(Boolean.class).single());
+            if (stillReferenced) {
+                tx.executeWithoutResult(s -> db.sql("DELETE FROM library_cleanup WHERE object_key=?").param(key).update());
+                continue;
+            }
+            try {
+                storage.deleteObject(key);
+                tx.executeWithoutResult(s -> db.sql("DELETE FROM library_cleanup WHERE object_key=?").param(key).update());
+            } catch (RuntimeException ex) {
+                log.warn("Không thể xóa object MinIO {} trong chu kỳ dọn dẹp, sẽ thử lại sau 10 phút: {}", key, ex.getMessage());
+                tx.executeWithoutResult(s -> db.sql(
+                        "UPDATE library_cleanup SET remove_after = now() + interval '10 minutes' WHERE object_key=?")
+                        .param(key).update());
+            }
         }
     }
 }

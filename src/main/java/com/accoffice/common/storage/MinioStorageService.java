@@ -15,6 +15,7 @@ public class MinioStorageService {
 
     private final MinioClient minioClient;
     private final String bucket;
+    private volatile boolean bucketReady;
 
     public MinioStorageService(
             MinioClient minioClient,
@@ -25,11 +26,15 @@ public class MinioStorageService {
     }
 
     public void ensureBucketExists() {
+        if (bucketReady) {
+            return;
+        }
         try {
             boolean exists = minioClient.bucketExists(BucketExistsArgs.builder().bucket(bucket).build());
             if (!exists) {
                 minioClient.makeBucket(MakeBucketArgs.builder().bucket(bucket).build());
             }
+            bucketReady = true;
         } catch (Exception e) {
             throw new IllegalStateException("Không thể khởi tạo MinIO bucket: " + bucket, e);
         }
@@ -69,13 +74,20 @@ public class MinioStorageService {
     }
 
     public void putDocument(String key, byte[] data) {
+        putBytes(key, data, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Không lưu được mẫu Word.");
+    }
+
+    public void putBytes(String key, byte[] data, String contentType, String errorMessage) {
         ensureBucketExists();
         try {
-            minioClient.putObject(io.minio.PutObjectArgs.builder().bucket(bucket).object(key)
-                    .contentType("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-                    .stream(new java.io.ByteArrayInputStream(data), data.length, -1).build());
+            minioClient.putObject(PutObjectArgs.builder()
+                    .bucket(bucket)
+                    .object(key)
+                    .contentType(contentType != null && !contentType.isBlank() ? contentType : "application/octet-stream")
+                    .stream(new java.io.ByteArrayInputStream(data), data.length, -1)
+                    .build());
         } catch (Exception ex) {
-            throw new BusinessException(ErrorCode.EXTERNAL_ERROR, "Không lưu được mẫu Word.");
+            throw new BusinessException(ErrorCode.EXTERNAL_ERROR, errorMessage);
         }
     }
 
@@ -92,6 +104,12 @@ public class MinioStorageService {
     public void deleteObject(String objectKey) {
         try {
             minioClient.removeObject(RemoveObjectArgs.builder().bucket(bucket).object(objectKey).build());
+        } catch (ErrorResponseException e) {
+            String code = e.errorResponse() != null ? e.errorResponse().code() : "";
+            if ("NoSuchKey".equals(code) || "NoSuchBucket".equals(code)) {
+                return;
+            }
+            throw new IllegalStateException("Không thể xóa tệp trên MinIO: " + objectKey, e);
         } catch (Exception e) {
             throw new IllegalStateException("Không thể xóa tệp trên MinIO: " + objectKey, e);
         }

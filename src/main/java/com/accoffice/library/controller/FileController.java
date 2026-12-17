@@ -43,6 +43,26 @@ public class FileController {
         return ApiResponse.success(files.listBySection(section, actor));
     }
 
+    @GetMapping("/search")
+    public ApiResponse<FileService.FilePageResponse> search(
+            @RequestParam(defaultValue = "phanmem") String section,
+            @RequestParam(required = false) Boolean internal,
+            @RequestParam(required = false) String folder,
+            @RequestParam(required = false) String q,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(files.search(section, internal, folder, q, page, size, actor));
+    }
+
+    @GetMapping("/folders")
+    public ApiResponse<List<String>> folders(
+            @RequestParam(defaultValue = "phanmem") String section,
+            @RequestParam(required = false) Boolean internal,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(files.listFolders(section, internal, actor));
+    }
+
     @PostMapping("/presign")
     @PreAuthorize("hasRole('ADMIN')")
     public ApiResponse<PresignUploadResponse> presign(@Valid @RequestBody PresignUploadRequest input,

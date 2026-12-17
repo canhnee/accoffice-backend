@@ -232,8 +232,12 @@ public class PersonalStorageService {
         params.add(userId);
 
         if (status != null && !status.isBlank() && !"ALL".equalsIgnoreCase(status)) {
-            where.append(" AND f.status = ?");
-            params.add(status.toUpperCase(Locale.ROOT));
+            if ("TRASH_AND_PURGING".equalsIgnoreCase(status)) {
+                where.append(" AND f.status IN ('TRASH', 'PURGING')");
+            } else {
+                where.append(" AND f.status = ?");
+                params.add(status.toUpperCase(Locale.ROOT));
+            }
         } else {
             where.append(" AND f.status IN ('READY', 'TEMPORARY')");
         }
@@ -646,7 +650,7 @@ public class PersonalStorageService {
     public TrashListResponse listTrash(Long userId) {
         List<FolderDto> trashFolders = folders.findByOwnerIdAndScopeAndStatusOrderByPathAsc(userId, "PERSONAL", "TRASH")
                 .stream().map(this::toFolderDto).toList();
-        List<PersonalFileDto> trashFiles = listFiles(userId, null, "TRASH", null, null, 0, 100).items();
+        List<PersonalFileDto> trashFiles = listFiles(userId, null, "TRASH_AND_PURGING", null, null, 0, 100).items();
         return new TrashListResponse(trashFolders, trashFiles);
     }
 
@@ -910,6 +914,27 @@ public class PersonalStorageService {
             } catch (RuntimeException ex) {
                 org.slf4j.LoggerFactory.getLogger(PersonalStorageService.class)
                         .warn("Tự động dọn tệp #{} thất bại: {}", row[0], ex.getMessage());
+            }
+        }
+        return count;
+    }
+
+    @Scheduled(fixedDelay = 300000)
+    public int retryConfirmedPurgingFiles() {
+        List<Object[]> stuck = db.sql("""
+                SELECT id, owner_id FROM files
+                WHERE scope = 'PERSONAL' AND status = 'PURGING'
+                ORDER BY id ASC
+                LIMIT 100
+                """).query((rs, rowNum) -> new Object[]{rs.getLong("id"), rs.getLong("owner_id")}).list();
+        int count = 0;
+        for (Object[] row : stuck) {
+            try {
+                purgeFilePermanent((Long) row[1], (Long) row[0]);
+                count++;
+            } catch (RuntimeException ex) {
+                org.slf4j.LoggerFactory.getLogger(PersonalStorageService.class)
+                        .warn("Thử lại xóa tệp PURGING #{} thất bại: {}", row[0], ex.getMessage());
             }
         }
         return count;

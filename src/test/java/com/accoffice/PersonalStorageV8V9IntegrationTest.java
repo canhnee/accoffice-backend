@@ -623,4 +623,40 @@ class PersonalStorageV8V9IntegrationTest {
             }
         }
     }
+
+    @Test
+    void purgingFileStaysVisibleInTrashCannotBeRestoredAndRetriesWithoutDoubleDecrement() {
+        User u = seedUser("purging_retry_" + UUID.randomUUID().toString().substring(0, 6), UserRole.USER);
+        byte[] data = "hello-purge".getBytes(StandardCharsets.UTF_8);
+        var saved = personal.saveBytesToPersonal(
+                u.getId(), null, "stuck-purge.txt", "text/plain", data,
+                "PERMANENT", "UPLOAD", "RENAME", null, null
+        );
+        assertEquals(data.length, quotas.findById(u.getId()).orElseThrow().getUsedBytes());
+
+        personal.moveToTrash(u.getId(), new PersonalStorageService.TrashMoveRequest(List.of(saved.id()), null));
+
+        doThrow(new RuntimeException("MinIO unavailable")).when(adapter).deleteObject(anyString());
+        assertThrows(RuntimeException.class, () -> personal.purgeFilePermanent(u.getId(), saved.id()));
+
+        StoredFile stuck = files.findById(saved.id()).orElseThrow();
+        assertEquals("PURGING", stuck.getStatus());
+
+        var trash = personal.listTrash(u.getId());
+        assertTrue(trash.files().stream().anyMatch(f -> f.id().equals(saved.id()) && "PURGING".equals(f.status())));
+
+        assertThrows(BusinessException.class, () -> personal.restoreFromTrash(
+                u.getId(), "FILE", saved.id(), new PersonalStorageService.RestoreRequest(null, true, "RENAME")));
+        assertEquals(data.length, quotas.findById(u.getId()).orElseThrow().getUsedBytes());
+
+        doNothing().when(adapter).deleteObject(anyString());
+        int retried = personal.retryConfirmedPurgingFiles();
+        assertTrue(retried >= 1);
+        assertTrue(files.findById(saved.id()).isEmpty());
+        assertEquals(0L, quotas.findById(u.getId()).orElseThrow().getUsedBytes());
+
+        // Idempotent second run must not underflow or fail
+        assertEquals(0, personal.retryConfirmedPurgingFiles());
+        assertEquals(0L, quotas.findById(u.getId()).orElseThrow().getUsedBytes());
+    }
 }

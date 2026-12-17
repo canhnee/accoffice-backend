@@ -39,6 +39,9 @@ public class Template {
     @Column(name = "orig_minio_key", length = 255)
     private String origMinioKey;
 
+    @Column(name = "file_id")
+    private Long fileId;
+
     @Column(nullable = false)
     private int uses = 0;
 

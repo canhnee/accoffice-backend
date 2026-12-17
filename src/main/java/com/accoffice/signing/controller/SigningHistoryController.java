@@ -4,9 +4,9 @@ import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
-import com.accoffice.common.storage.MinioStorageService;
 import com.accoffice.signing.model.SigningHistory;
 import com.accoffice.signing.repository.SigningHistoryRepository;
+import com.accoffice.storage.StorageCoreService;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -31,8 +31,7 @@ import java.util.List;
 public class SigningHistoryController {
 
     private final SigningHistoryRepository histories;
-    private final MinioStorageService storage;
-    private final JdbcClient db;
+    private final StorageCoreService storage;
 
     public record HistoryItem(
             Long id,
@@ -42,6 +41,7 @@ public class SigningHistoryController {
             String mime,
             long size,
             boolean hasFile,
+            Long fileId,
             OffsetDateTime createdAt
     ) {
         static HistoryItem from(SigningHistory entity) {
@@ -52,7 +52,8 @@ public class SigningHistoryController {
                     entity.getDetail(),
                     entity.getMime(),
                     entity.getSize(),
-                    entity.getMinioKey() != null && !entity.getMinioKey().isBlank(),
+                    entity.getFileId() != null || (entity.getMinioKey() != null && !entity.getMinioKey().isBlank()),
+                    entity.getFileId(),
                     entity.getCreatedAt()
             );
         }
@@ -163,7 +164,7 @@ public class SigningHistoryController {
                 ? sanitizeFilename(requestedName)
                 : entity.getFilename();
 
-        try (var stream = storage.open(entity.getMinioKey())) {
+        try (var stream = storage.openObject(entity.getMinioKey())) {
             response.setHeader("Cache-Control", "private, no-store");
             response.setHeader("Content-Disposition", ContentDisposition.attachment()
                     .filename(downloadName, StandardCharsets.UTF_8).build().toString());
@@ -185,9 +186,7 @@ public class SigningHistoryController {
         String key = entity.getMinioKey();
         histories.delete(entity);
         if (key != null && !key.isBlank()) {
-            db.sql("INSERT INTO library_cleanup(object_key, remove_after) VALUES (?, now()) ON CONFLICT (object_key) DO NOTHING")
-                    .param(key)
-                    .update();
+            storage.enqueueCleanup(key, 0);
         }
         return ApiResponse.success(null);
     }
@@ -199,9 +198,7 @@ public class SigningHistoryController {
         for (var item : items) {
             String key = item.getMinioKey();
             if (key != null && !key.isBlank()) {
-                db.sql("INSERT INTO library_cleanup(object_key, remove_after) VALUES (?, now()) ON CONFLICT (object_key) DO NOTHING")
-                        .param(key)
-                        .update();
+                storage.enqueueCleanup(key, 0);
             }
         }
         histories.deleteAllInBatch(items);

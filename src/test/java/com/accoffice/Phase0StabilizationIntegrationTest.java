@@ -3,7 +3,7 @@ package com.accoffice;
 import com.accoffice.auth.model.User;
 import com.accoffice.auth.model.UserRole;
 import com.accoffice.auth.repository.UserRepository;
-import com.accoffice.common.storage.MinioStorageService;
+import com.accoffice.storage.MinioStorageAdapter;
 import com.accoffice.library.model.Article;
 import com.accoffice.library.model.StoredFile;
 import com.accoffice.library.repository.ArticleRepository;
@@ -48,7 +48,7 @@ class Phase0StabilizationIntegrationTest {
     @Autowired StoredFileRepository files;
     @Autowired ArticleRepository articles;
     @Autowired JdbcClient db;
-    @MockBean MinioStorageService storage;
+    @MockBean MinioStorageAdapter storage;
 
     private static final String PASSWORD = "ExampleOnly123";
     private long adminId;

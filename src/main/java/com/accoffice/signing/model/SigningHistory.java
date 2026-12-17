@@ -42,6 +42,9 @@ public class SigningHistory {
     @Column(name = "minio_key", length = 500)
     private String minioKey;
 
+    @Column(name = "file_id")
+    private Long fileId;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt = OffsetDateTime.now();
 }

@@ -4,22 +4,20 @@ import com.accoffice.common.event.ActivityEvent;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.security.UserPrincipal;
-import com.accoffice.common.storage.MinioStorageService;
 import com.accoffice.library.dto.request.FileLocation;
 import com.accoffice.library.dto.request.PresignUploadRequest;
 import com.accoffice.library.dto.response.FileItemResponse;
 import com.accoffice.library.dto.response.PresignUploadResponse;
 import com.accoffice.library.model.StoredFile;
 import com.accoffice.library.repository.StoredFileRepository;
+import com.accoffice.storage.StorageAccessPolicy;
+import com.accoffice.storage.StorageCleanupJob;
+import com.accoffice.storage.StorageCoreService;
 import lombok.RequiredArgsConstructor;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionTemplate;
 
 import java.text.Normalizer;
 import java.time.OffsetDateTime;
@@ -33,18 +31,18 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class FileService {
-    private static final Logger log = LoggerFactory.getLogger(FileService.class);
     private static final String VN_ACCENTED =
             "áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđ";
     private static final String VN_PLAIN =
             "aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyyd";
 
     private final StoredFileRepository files;
-    private final MinioStorageService storage;
+    private final StorageCoreService storage;
+    private final StorageAccessPolicy accessPolicy;
+    private final StorageCleanupJob cleanupJob;
     private final ApplicationEventPublisher events;
     private final JdbcClient db;
     private final BankDirectory banks;
-    private final TransactionTemplate tx;
 
     private FileItemResponse item(StoredFile f) {
         return new FileItemResponse(f.getId(), f.getSection(), f.getPrefixPath(), f.getName(),
@@ -55,7 +53,7 @@ public class FileService {
                                    long totalSize, long branchCount) {}
 
     public List<FileItemResponse> listBySection(String section, UserPrincipal actor) {
-        return files.findBySectionAndReadyTrueOrderByPrefixPathAscNameAsc(section).stream()
+        return files.findCompanyReadyBySection(section).stream()
                 .filter(f -> !f.isInternal() || "ADMIN".equals(actor.role())).map(this::item).toList();
     }
 
@@ -63,7 +61,7 @@ public class FileService {
         boolean isAdmin = "ADMIN".equals(actor.role());
         if (Boolean.TRUE.equals(internal) && !isAdmin) return List.of();
         StringBuilder sql = new StringBuilder(
-                "SELECT DISTINCT prefix_path FROM files WHERE ready = TRUE AND prefix_path <> ''");
+                "SELECT DISTINCT prefix_path FROM files WHERE ready = TRUE AND status = 'READY' AND owner_id IS NULL AND scope IN ('SHARED', 'INTERNAL') AND prefix_path <> ''");
         List<Object> params = new ArrayList<>();
         if (section != null && !section.isBlank() && !"all".equals(section)) {
             sql.append(" AND section = ?");
@@ -116,7 +114,7 @@ public class FileService {
         String cleanFolder = folder == null ? "" : folder.strip().replaceAll("^/+|/+$", "");
         String cleanQ = q == null ? "" : q.strip();
 
-        StringBuilder where = new StringBuilder(" WHERE ready = TRUE");
+        StringBuilder where = new StringBuilder(" WHERE ready = TRUE AND status = 'READY' AND owner_id IS NULL AND scope IN ('SHARED', 'INTERNAL')");
         List<Object> params = new ArrayList<>();
 
         if (section != null && !section.isBlank() && !"all".equals(section)) {
@@ -168,7 +166,7 @@ public class FileService {
         long branchCount = 0;
         if (!cleanFolder.isEmpty()) {
             StringBuilder bSql = new StringBuilder(
-                    "SELECT COUNT(*) FROM files WHERE ready = TRUE AND (prefix_path = ? OR prefix_path LIKE ? ESCAPE '\\')");
+                    "SELECT COUNT(*) FROM files WHERE ready = TRUE AND status = 'READY' AND owner_id IS NULL AND scope IN ('SHARED', 'INTERNAL') AND (prefix_path = ? OR prefix_path LIKE ? ESCAPE '\\')");
             List<Object> bParams = new ArrayList<>();
             bParams.add(cleanFolder);
             bParams.add(escapeLike(cleanFolder) + "/%");
@@ -220,6 +218,7 @@ public class FileService {
         file.setPrefixPath(path);
         file.setName(name);
         file.setInternal(input.internal());
+        file.setScope(input.internal() ? "INTERNAL" : "SHARED");
     }
 
     private boolean invalidPart(String part) {
@@ -238,13 +237,17 @@ public class FileService {
         file.setMime(req.mime());
         file.setSize(req.size());
         file.setMinioKey("staging/" + UUID.randomUUID());
+        file.setReady(false);
+        file.setStatus("UPLOADING");
+        file.setOwnerId(null);
+        file.setSourceModule("LIB");
         file.setCreatedBy(actor.id());
         storage.ensureBucketExists();
         files.save(file);
         // A cancelled PUT can still finish late. Sweep staging after the signed URL expires.
-        db.sql("INSERT INTO library_cleanup VALUES (?, now() + interval '2 hours')").param(file.getMinioKey()).update();
+        cleanupJob.enqueueCleanup(file.getMinioKey(), 2);
         log(actor, "Bắt đầu tải lên", file, ip);
-        return new PresignUploadResponse(file.getId(), file.getMinioKey(), storage.presignPutUrl(file.getMinioKey(), 30));
+        return new PresignUploadResponse(file.getId(), file.getMinioKey(), storage.presignCompanyPut(file.getMinioKey(), 30));
     }
 
     private StoredFile locked(Long id) {
@@ -254,12 +257,15 @@ public class FileService {
     @Transactional
     public FileItemResponse complete(Long id, UserPrincipal actor, String ip) {
         var file = locked(id);
+        accessPolicy.requireCompanyManageable(file, actor);
         if (!actor.id().equals(file.getCreatedBy())) throw new BusinessException(ErrorCode.FORBIDDEN);
         if (!file.isReady()) {
             String key = "library/" + file.getMinioKey().substring("staging/".length());
             storage.verifyAndCopy(file.getMinioKey(), key, file.getSize());
             file.setMinioKey(key);
             file.setReady(true);
+            file.setStatus("READY");
+            file.setCurrentVersion(1);
             log(actor, "Hoàn tất tải lên", file, ip);
         }
         return item(file);
@@ -268,6 +274,7 @@ public class FileService {
     @Transactional
     public FileItemResponse move(Long id, FileLocation input, UserPrincipal actor, String ip) {
         var file = locked(id);
+        accessPolicy.requireCompanyManageable(file, actor);
         if (!file.isReady()) throw new BusinessException(ErrorCode.NOT_FOUND);
         String old = description(file);
         locate(file, input);
@@ -280,7 +287,7 @@ public class FileService {
         String destination = to.strip().replaceAll("^/+|/+$", "");
         if (from.isBlank() || destination.isEmpty() || destination.equals(from) || destination.startsWith(from + "/"))
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Chọn thư mục khác, bên ngoài thư mục nguồn.");
-        var scope = files.findBySectionAndReadyTrueAndInternalOrderById("phanmem", internal);
+        var scope = files.findCompanyReadyForMove("phanmem", internal);
         int moved = 0;
         for (var file : scope) {
             String folder = file.getPrefixPath();
@@ -296,9 +303,9 @@ public class FileService {
     }
 
     public StoredFile readable(Long id, UserPrincipal actor) {
-        var file = files.findById(id).filter(StoredFile::isReady)
+        var file = files.findById(id)
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
-        if (file.isInternal() && !"ADMIN".equals(actor.role())) throw new BusinessException(ErrorCode.FORBIDDEN);
+        accessPolicy.requireCompanyReadable(file, actor);
         return file;
     }
 
@@ -314,43 +321,14 @@ public class FileService {
     @Transactional
     public void deleteFile(Long id, boolean cancel, UserPrincipal actor, String ip) {
         var file = locked(id);
+        accessPolicy.requireCompanyManageable(file, actor);
         if (cancel && file.isReady()) throw new BusinessException(ErrorCode.CONFLICT, "Tệp đã hoàn tất.");
-        if (file.isReady()) db.sql("INSERT INTO library_cleanup VALUES (?, now())").param(file.getMinioKey()).update();
+        if (file.isReady()) cleanupJob.enqueueCleanup(file.getMinioKey(), 0);
         files.delete(file);
         log(actor, file.isReady() ? "Xóa tệp" : "Hủy tải lên", file, ip);
     }
 
-    @Scheduled(fixedDelay = 300000)
     public void cleanup() {
-        tx.executeWithoutResult(status -> {
-            for (var stale : files.findTop100ByReadyFalseAndCreatedAtBefore(OffsetDateTime.now().minusHours(2))) {
-                files.delete(stale);
-            }
-        });
-        List<String> keys = db.sql("""
-                SELECT object_key FROM library_cleanup WHERE remove_after <= now()
-                ORDER BY remove_after LIMIT 100
-                """).query(String.class).list();
-        for (String key : keys) {
-            boolean stillReferenced = Boolean.TRUE.equals(db.sql("""
-                    SELECT EXISTS(
-                        SELECT 1 FROM files
-                        WHERE minio_key = ? AND (ready = TRUE OR created_at > now() - interval '2 hours')
-                    )
-                    """).param(key).query(Boolean.class).single());
-            if (stillReferenced) {
-                tx.executeWithoutResult(s -> db.sql("DELETE FROM library_cleanup WHERE object_key=?").param(key).update());
-                continue;
-            }
-            try {
-                storage.deleteObject(key);
-                tx.executeWithoutResult(s -> db.sql("DELETE FROM library_cleanup WHERE object_key=?").param(key).update());
-            } catch (RuntimeException ex) {
-                log.warn("Không thể xóa object MinIO {} trong chu kỳ dọn dẹp, sẽ thử lại sau 10 phút: {}", key, ex.getMessage());
-                tx.executeWithoutResult(s -> db.sql(
-                        "UPDATE library_cleanup SET remove_after = now() + interval '10 minutes' WHERE object_key=?")
-                        .param(key).update());
-            }
-        }
+        cleanupJob.cleanup();
     }
 }

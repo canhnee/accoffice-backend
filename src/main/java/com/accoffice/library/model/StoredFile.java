@@ -45,6 +45,30 @@ public class StoredFile {
     @Column(nullable = false)
     private boolean ready;
 
+    @Column(nullable = false, length = 20)
+    private String scope = "SHARED";
+
+    @Column(name = "owner_id")
+    private Long ownerId;
+
+    @Column(nullable = false, length = 20)
+    private String status = "READY";
+
+    @Column(name = "current_version", nullable = false)
+    private int currentVersion = 1;
+
+    @Column(name = "source_module", length = 30)
+    private String sourceModule;
+
+    @Column(name = "expires_at")
+    private OffsetDateTime expiresAt;
+
+    @Column(name = "deleted_at")
+    private OffsetDateTime deletedAt;
+
+    @Column(name = "purge_after")
+    private OffsetDateTime purgeAfter;
+
     @Column(name = "created_by")
     private Long createdBy;
 

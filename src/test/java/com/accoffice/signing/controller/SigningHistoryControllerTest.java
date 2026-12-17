@@ -1,13 +1,11 @@
 package com.accoffice.signing.controller;
 
 import com.accoffice.common.exception.BusinessException;
-import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.security.UserPrincipal;
-import com.accoffice.common.storage.MinioStorageService;
 import com.accoffice.signing.model.SigningHistory;
 import com.accoffice.signing.repository.SigningHistoryRepository;
+import com.accoffice.storage.StorageCoreService;
 import org.junit.jupiter.api.Test;
-import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockMultipartFile;
 
 import java.nio.charset.StandardCharsets;
@@ -28,15 +26,14 @@ class SigningHistoryControllerTest {
     @Test
     void createMetadataNeverUploadsFileContentToMinio() {
         SigningHistoryRepository repo = mock(SigningHistoryRepository.class);
-        MinioStorageService storage = mock(MinioStorageService.class);
-        JdbcClient db = mock(JdbcClient.class);
+        StorageCoreService storage = mock(StorageCoreService.class);
         when(repo.saveAndFlush(any(SigningHistory.class))).thenAnswer(inv -> {
             SigningHistory entity = inv.getArgument(0);
             entity.setId(101L);
             return entity;
         });
 
-        var controller = new SigningHistoryController(repo, storage, db);
+        var controller = new SigningHistoryController(repo, storage);
         var file = new MockMultipartFile("file", "hop-dong.pdf", "application/pdf", "%PDF-1.4".getBytes(StandardCharsets.UTF_8));
 
         var resJson = controller.createMetadata(
@@ -58,8 +55,7 @@ class SigningHistoryControllerTest {
     @Test
     void renameUpdatesOnlyOwnedHistoryItem() {
         SigningHistoryRepository repo = mock(SigningHistoryRepository.class);
-        MinioStorageService storage = mock(MinioStorageService.class);
-        JdbcClient db = mock(JdbcClient.class);
+        StorageCoreService storage = mock(StorageCoreService.class);
 
         var owned = new SigningHistory();
         owned.setId(5L);
@@ -71,7 +67,7 @@ class SigningHistoryControllerTest {
         when(repo.findByIdAndUserId(5L, 9L)).thenReturn(Optional.empty());
         when(repo.saveAndFlush(any(SigningHistory.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        var controller = new SigningHistoryController(repo, storage, db);
+        var controller = new SigningHistoryController(repo, storage);
         var updated = controller.rename(5L, new SigningHistoryController.RenameRequest("moi:2026.pdf"), actor(7L, "ketoan"));
 
         assertEquals("moi-2026.pdf", updated.data().filename());
@@ -83,12 +79,7 @@ class SigningHistoryControllerTest {
     @Test
     void clearAllQueuesLegacyKeysIntoOutboxInsteadOfDeletingBeforeCommit() {
         SigningHistoryRepository repo = mock(SigningHistoryRepository.class);
-        MinioStorageService storage = mock(MinioStorageService.class);
-        JdbcClient db = mock(JdbcClient.class);
-        JdbcClient.StatementSpec spec = mock(JdbcClient.StatementSpec.class);
-        when(db.sql(anyString())).thenReturn(spec);
-        when(spec.param(any())).thenReturn(spec);
-        when(spec.update()).thenReturn(1);
+        StorageCoreService storage = mock(StorageCoreService.class);
 
         var first = new SigningHistory();
         first.setId(1L);
@@ -102,12 +93,12 @@ class SigningHistoryControllerTest {
 
         when(repo.findAllByUserId(7L)).thenReturn(List.of(first, second));
 
-        var controller = new SigningHistoryController(repo, storage, db);
+        var controller = new SigningHistoryController(repo, storage);
         controller.clearAll(actor(7L, "ketoan"));
 
-        verify(spec).param("signing-history/7/a.pdf");
-        verify(spec, times(1)).update();
+        verify(storage).enqueueCleanup("signing-history/7/a.pdf", 0);
+        verify(storage, times(1)).enqueueCleanup(anyString(), eq(0));
         verify(repo).deleteAllInBatch(List.of(first, second));
-        verifyNoInteractions(storage);
+        verifyNoMoreInteractions(storage);
     }
 }

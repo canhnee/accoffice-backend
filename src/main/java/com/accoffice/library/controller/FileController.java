@@ -2,13 +2,13 @@ package com.accoffice.library.controller;
 
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
-import com.accoffice.common.storage.MinioStorageService;
 import com.accoffice.library.dto.request.FileLocation;
 import com.accoffice.library.dto.request.PresignUploadRequest;
 import com.accoffice.library.dto.response.FileItemResponse;
 import com.accoffice.library.dto.response.PresignUploadResponse;
 import com.accoffice.library.service.FileService;
 import com.accoffice.library.service.BankDirectory;
+import com.accoffice.storage.StorageCoreService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -35,7 +35,7 @@ public class FileController {
         return ApiResponse.success(banks.names);
     }
 
-    private final MinioStorageService storage;
+    private final StorageCoreService storage;
 
     @GetMapping
     public ApiResponse<List<FileItemResponse>> list(@RequestParam(defaultValue = "phanmem") String section,
@@ -104,7 +104,7 @@ public class FileController {
     public void download(@PathVariable Long id, @AuthenticationPrincipal UserPrincipal actor,
             HttpServletRequest http, HttpServletResponse response) throws IOException {
         var file = files.readable(id, actor);
-        try (var stream = storage.open(file.getMinioKey())) {
+        try (var stream = storage.openObject(file.getMinioKey())) {
             files.log(actor, "Đọc tệp", file, http.getRemoteAddr());
             response.setHeader("Cache-Control", "private, no-store");
             response.setHeader("Content-Disposition", ContentDisposition.attachment()

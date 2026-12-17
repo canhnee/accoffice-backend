@@ -7,7 +7,7 @@ import com.accoffice.common.event.ActivityEvent;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.security.UserPrincipal;
-import com.accoffice.common.storage.MinioStorageService;
+import com.accoffice.storage.StorageCoreService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
@@ -31,7 +31,7 @@ import java.util.zip.ZipInputStream;
 @RequiredArgsConstructor
 public class TemplateController {
     private final TemplateRepository templates;
-    private final MinioStorageService storage;
+    private final StorageCoreService storage;
     private final ObjectMapper mapper;
     private final ApplicationEventPublisher events;
     private final JdbcClient db;
@@ -58,7 +58,7 @@ public class TemplateController {
     public byte[] original(@PathVariable long id) throws IOException {
         var template = templates.findById(id).orElseThrow(() ->
                 new BusinessException(ErrorCode.NOT_FOUND, "Mẫu không còn tồn tại."));
-        try (var stream = storage.open(template.getMinioKey())) {
+        try (var stream = storage.openObject(template.getMinioKey())) {
             return stream.readAllBytes();
         }
     }
@@ -82,14 +82,14 @@ public class TemplateController {
         template.setProvider(config.provider().strip());
         template.setCreatedBy(actor.id());
         template.setFields(mapper.valueToTree(config.fields()));
-        String key = "templates/" + UUID.randomUUID() + ".docx";
-        template.setMinioKey(key);
-        template.setOrigMinioKey(key);
-        storage.putDocument(key, data);
+        var storedFile = storage.storeCompanyTemplate(template.getName(), data, actor.id());
+        template.setFileId(storedFile.getId());
+        template.setMinioKey(storedFile.getMinioKey());
+        template.setOrigMinioKey(storedFile.getMinioKey());
         try {
             templates.saveAndFlush(template);
         } catch (RuntimeException ex) {
-            storage.deleteObject(key);
+            storage.enqueueCleanup(storedFile.getMinioKey(), 0);
             throw ex;
         }
         events.publishEvent(new ActivityEvent(actor.id(), "Công bố mẫu Word", "DOC #" + template.getId(), request.getRemoteAddr()));

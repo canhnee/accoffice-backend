@@ -1,9 +1,8 @@
 package com.accoffice.library.service;
 
 import com.accoffice.common.security.JwtTokenProvider;
-import com.accoffice.common.storage.MinioStorageService;
-import com.accoffice.library.model.StoredFile;
-import com.accoffice.library.repository.StoredFileRepository;
+import com.accoffice.storage.MinioStorageAdapter;
+import com.accoffice.storage.StorageCleanupJob;
 import io.minio.MinioClient;
 import io.minio.RemoveObjectArgs;
 import io.minio.errors.ErrorResponseException;
@@ -42,14 +41,12 @@ class FileCleanupTest {
 
     @Test
     void cleanupIsolatesSingleFailureAndReschedulesWithoutStoppingBatch() {
-        StoredFileRepository repo = mock(StoredFileRepository.class);
-        MinioStorageService storage = mock(MinioStorageService.class);
+        MinioStorageAdapter adapter = mock(MinioStorageAdapter.class);
         JdbcClient db = mock(JdbcClient.class);
 
-        StoredFile stale = new StoredFile();
-        stale.setId(99L);
-        stale.setMinioKey("staging/stale-99");
-        when(repo.findTop100ByReadyFalseAndCreatedAtBefore(any(OffsetDateTime.class))).thenReturn(List.of(stale));
+        var sweepSpec = mock(JdbcClient.StatementSpec.class);
+        when(db.sql(contains("DELETE FROM files"))).thenReturn(sweepSpec);
+        when(sweepSpec.update()).thenReturn(1);
 
         var selectKeysSpec = mock(JdbcClient.StatementSpec.class);
         var selectKeysResult = mock(JdbcClient.MappedQuerySpec.class);
@@ -74,29 +71,28 @@ class FileCleanupTest {
         when(retrySpec.param(any())).thenReturn(retrySpec);
         when(retrySpec.update()).thenReturn(1);
 
-        doThrow(new IllegalStateException("MinIO unavailable")).when(storage).deleteObject("library/a");
-        doNothing().when(storage).deleteObject("library/b");
+        doThrow(new IllegalStateException("MinIO unavailable")).when(adapter).deleteObject("library/a");
+        doNothing().when(adapter).deleteObject("library/b");
 
-        var service = new FileService(repo, storage, mock(ApplicationEventPublisher.class), db, mock(BankDirectory.class), immediateTx());
-        assertDoesNotThrow(service::cleanup);
+        var job = new StorageCleanupJob(adapter, db, immediateTx());
+        assertDoesNotThrow(job::cleanup);
 
-        // Stale uploading record deleted
-        verify(repo).delete(stale);
+        // Stale company upload swept
+        verify(sweepSpec).update();
         // library/a failed -> rescheduled for retry, not deleted from outbox
         verify(retrySpec).param("library/a");
         verify(retrySpec).update();
         // library/b succeeded even though library/a failed
-        verify(storage).deleteObject("library/b");
+        verify(adapter).deleteObject("library/b");
         verify(deleteSpec).param("library/b");
         // library/active is still referenced by active file -> never deleted from MinIO, only removed from outbox
-        verify(storage, never()).deleteObject("library/active");
+        verify(adapter, never()).deleteObject("library/active");
         verify(deleteSpec).param("library/active");
         verify(deleteSpec, times(2)).update();
 
         // Running cleanup again with empty queue is safe and idempotent
-        when(repo.findTop100ByReadyFalseAndCreatedAtBefore(any(OffsetDateTime.class))).thenReturn(List.of());
         when(selectKeysResult.list()).thenReturn(List.of());
-        assertDoesNotThrow(service::cleanup);
+        assertDoesNotThrow(job::cleanup);
     }
 
     @Test
@@ -108,9 +104,9 @@ class FileCleanupTest {
         when(noSuchKey.errorResponse()).thenReturn(error);
 
         doThrow(noSuchKey).when(client).removeObject(any(RemoveObjectArgs.class));
-        var storage = new MinioStorageService(client, "accoffice-files");
+        var adapter = new MinioStorageAdapter(client, "accoffice-files");
 
-        assertDoesNotThrow(() -> storage.deleteObject("library/missing-key"));
+        assertDoesNotThrow(() -> adapter.deleteObject("library/missing-key"));
     }
 
     @Test

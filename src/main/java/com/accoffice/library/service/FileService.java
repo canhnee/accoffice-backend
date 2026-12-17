@@ -101,6 +101,10 @@ public class FileService {
                 .toLowerCase(Locale.ROOT).trim();
     }
 
+    private static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
     public FilePageResponse search(String section, Boolean internal, String folder, String q,
                                    int page, int size, UserPrincipal actor) {
         boolean isAdmin = "ADMIN".equals(actor.role());
@@ -126,13 +130,13 @@ public class FileService {
             where.append(" AND is_internal = FALSE");
         }
         if (!cleanFolder.isEmpty()) {
-            where.append(" AND (prefix_path = ? OR prefix_path LIKE ?)");
+            where.append(" AND (prefix_path = ? OR prefix_path LIKE ? ESCAPE '\\')");
             params.add(cleanFolder);
-            params.add(cleanFolder + "/%");
+            params.add(escapeLike(cleanFolder) + "/%");
         }
         if (!cleanQ.isEmpty()) {
             String foldedQ = fold(cleanQ);
-            String foldedLike = "%" + foldedQ + "%";
+            String foldedLike = "%" + escapeLike(foldedQ) + "%";
             String nameFoldExpr = "translate(LOWER(name), '" + VN_ACCENTED + "', '" + VN_PLAIN + "')";
             String pathFoldExpr = "translate(LOWER(prefix_path), '" + VN_ACCENTED + "', '" + VN_PLAIN + "')";
             List<String> matchedBankCodes = banks.names.entrySet().stream()
@@ -140,13 +144,13 @@ public class FileService {
                     .map(java.util.Map.Entry::getKey)
                     .toList();
             if (matchedBankCodes.isEmpty()) {
-                where.append(" AND (").append(nameFoldExpr).append(" LIKE ? OR ").append(pathFoldExpr).append(" LIKE ?)");
+                where.append(" AND (").append(nameFoldExpr).append(" LIKE ? ESCAPE '\\' OR ").append(pathFoldExpr).append(" LIKE ? ESCAPE '\\')");
                 params.add(foldedLike);
                 params.add(foldedLike);
             } else {
                 String placeholders = String.join(",", java.util.Collections.nCopies(matchedBankCodes.size(), "?"));
-                where.append(" AND (").append(nameFoldExpr).append(" LIKE ? OR ").append(pathFoldExpr)
-                     .append(" LIKE ? OR (section = 'bieumau' AND prefix_path IN (")
+                where.append(" AND (").append(nameFoldExpr).append(" LIKE ? ESCAPE '\\' OR ").append(pathFoldExpr)
+                     .append(" LIKE ? ESCAPE '\\' OR (section = 'bieumau' AND prefix_path IN (")
                      .append(placeholders).append(")))");
                 params.add(foldedLike);
                 params.add(foldedLike);
@@ -164,10 +168,14 @@ public class FileService {
         long branchCount = 0;
         if (!cleanFolder.isEmpty()) {
             StringBuilder bSql = new StringBuilder(
-                    "SELECT COUNT(*) FROM files WHERE ready = TRUE AND section = 'phanmem' AND (prefix_path = ? OR prefix_path LIKE ?)");
+                    "SELECT COUNT(*) FROM files WHERE ready = TRUE AND (prefix_path = ? OR prefix_path LIKE ? ESCAPE '\\')");
             List<Object> bParams = new ArrayList<>();
             bParams.add(cleanFolder);
-            bParams.add(cleanFolder + "/%");
+            bParams.add(escapeLike(cleanFolder) + "/%");
+            if (section != null && !section.isBlank() && !"all".equals(section)) {
+                bSql.append(" AND section = ?");
+                bParams.add(section);
+            }
             if (internal != null) {
                 bSql.append(" AND is_internal = ?");
                 bParams.add(internal);

@@ -291,4 +291,49 @@ class Phase0StabilizationIntegrationTest {
                         .header("Authorization", "Bearer " + otherToken))
                 .andExpect(status().isNotFound());
     }
+
+    @Test
+    void librarySearchEscapesLikeWildcardsAndSeparatesBranches() throws Exception {
+        seedFile("phanmem", "A_B/sub", "file-ab.pdf", 10, false, true);
+        seedFile("phanmem", "AXB/sub", "file-axb.pdf", 20, false, true);
+        seedFile("phanmem", "A_B/secret", "internal-ab.pdf", 40, true, true);
+        seedFile("phanmem", "Docs", "100%_report.pdf", 30, false, true);
+
+        String userToken = loginTokens("p0_user").get("access");
+        String adminToken = loginTokens("p0_admin").get("access");
+
+        // folder=A_B must NOT match AXB/sub and must NOT leak A_B/secret for USER
+        http.perform(get("/api/files/search").param("section", "phanmem").param("folder", "A_B")
+                        .header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.totalSize").value(10))
+                .andExpect(jsonPath("$.data.branchCount").value(1))
+                .andExpect(jsonPath("$.data.items[0].name").value("file-ab.pdf"));
+
+        // ADMIN with internal=true sees only A_B/secret
+        http.perform(get("/api/files/search").param("section", "phanmem").param("folder", "A_B").param("internal", "true")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.totalSize").value(40))
+                .andExpect(jsonPath("$.data.branchCount").value(1))
+                .andExpect(jsonPath("$.data.items[0].name").value("internal-ab.pdf"));
+
+        // q=100% must match literal % only
+        http.perform(get("/api/files/search").param("section", "phanmem").param("q", "100%")
+                        .header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalElements").value(1))
+                .andExpect(jsonPath("$.data.items[0].name").value("100%_report.pdf"));
+
+        // Pagination consistency
+        http.perform(get("/api/files/search").param("section", "phanmem").param("page", "0").param("size", "1")
+                        .header("Authorization", "Bearer " + userToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items", hasSize(1)))
+                .andExpect(jsonPath("$.data.totalElements").value(3))
+                .andExpect(jsonPath("$.data.totalPages").value(3))
+                .andExpect(jsonPath("$.data.totalSize").value(60));
+    }
 }

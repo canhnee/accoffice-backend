@@ -69,6 +69,8 @@ public class BusinessLookup {
             String name,
             String address,
             String status,
+            String shortName,
+            String internationalName,
             String source,
             String error,
             OffsetDateTime checkedAt
@@ -154,19 +156,19 @@ public class BusinessLookup {
             if ("individual".equals(kind)) {
                 if (!code.matches("([0-9]{10}|[0-9]{12})")) {
                     errorCount++;
-                    items.add(new BatchItem(code, false, "", "", "", "invalid", "Mã cá nhân phải gồm 10 hoặc 12 chữ số.", OffsetDateTime.now()));
+                    items.add(new BatchItem(code, false, "", "", "", "", "", "invalid", "Mã cá nhân phải gồm 10 hoặc 12 chữ số.", OffsetDateTime.now()));
                     continue;
                 }
                 PersonalLookupResult personal = lookupPersonal(code, "", "", userId);
                 if (personal.found()) {
                     foundCount++;
-                    items.add(new BatchItem(code, true, personal.name(), personal.address(), personal.status(), personal.source(), "", personal.checkedAt()));
+                    items.add(new BatchItem(code, true, personal.name(), personal.address(), personal.status(), "", "", personal.source(), "", personal.checkedAt()));
                 } else if (personal.configured()) {
                     notFoundCount++;
-                    items.add(new BatchItem(code, false, "", "", "", personal.source(), personal.message(), personal.checkedAt()));
+                    items.add(new BatchItem(code, false, "", "", "", "", "", personal.source(), personal.message(), personal.checkedAt()));
                 } else {
                     errorCount++;
-                    items.add(new BatchItem(code, false, "", "", "", personal.source(), personal.message(), personal.checkedAt()));
+                    items.add(new BatchItem(code, false, "", "", "", "", "", personal.source(), personal.message(), personal.checkedAt()));
                 }
                 continue;
             }
@@ -174,14 +176,25 @@ public class BusinessLookup {
             try {
                 Result res = lookup(code, userId);
                 foundCount++;
-                items.add(new BatchItem(code, true, res.name(), res.address(), res.status(), res.source(), "", res.checkedAt()));
+                items.add(new BatchItem(
+                        code,
+                        true,
+                        res.name(),
+                        res.address(),
+                        res.status(),
+                        res.shortName() != null ? res.shortName() : "",
+                        res.internationalName() != null ? res.internationalName() : "",
+                        res.source(),
+                        "",
+                        res.checkedAt()
+                ));
             } catch (BusinessException ex) {
                 if (ex.getErrorCode() == ErrorCode.NOT_FOUND) {
                     notFoundCount++;
                 } else {
                     errorCount++;
                 }
-                items.add(new BatchItem(code, false, "", "", "", "error", ex.getMessage(), OffsetDateTime.now()));
+                items.add(new BatchItem(code, false, "", "", "", "", "", "error", ex.getMessage(), OffsetDateTime.now()));
             }
         }
 

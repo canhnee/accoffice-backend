@@ -8,7 +8,9 @@ spring:
     deserialization:
       accept-float-as-int: false
   config:
-    import: "optional:file:.env[.properties]"
+    import:
+      - "optional:file:.env[.properties]"
+      - "optional:file:source/accoffice-backend/.env[.properties]"
   application:
     name: accoffice-backend
   datasource:

@@ -3,6 +3,9 @@ package com.accoffice.storage;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 
+import org.apache.pdfbox.io.RandomAccessReadBuffer;
+import org.apache.pdfbox.pdfparser.PDFParser;
+
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
@@ -85,31 +88,22 @@ public final class FileContentValidator {
         if (bytes.length < 16) {
             return false;
         }
-        int headerSearchLen = Math.min(bytes.length, 1024);
-        String head = new String(bytes, 0, headerSearchLen, StandardCharsets.ISO_8859_1);
-        int pdfIdx = head.indexOf("%PDF-");
-        if (pdfIdx < 0 || pdfIdx + 7 >= head.length()) {
+        try (var input = new RandomAccessReadBuffer(bytes)) {
+            PDFParser parser = new PDFParser(input);
+            try (var document = parser.parse(false)) {
+                if (document.getNumberOfPages() < 1) return false;
+                int pages = 0;
+                for (var page : document.getPages()) {
+                    if (page.getMediaBox().getWidth() <= 0 || page.getMediaBox().getHeight() <= 0) {
+                        return false;
+                    }
+                    pages++;
+                }
+                return pages == document.getNumberOfPages();
+            }
+        } catch (IOException | RuntimeException ex) {
             return false;
         }
-        char major = head.charAt(pdfIdx + 5);
-        char dot = head.charAt(pdfIdx + 6);
-        char minor = head.charAt(pdfIdx + 7);
-        if ((major != '1' && major != '2') || dot != '.' || !Character.isDigit(minor)) {
-            return false;
-        }
-
-        int tailStart = Math.max(0, bytes.length - 2048);
-        String tail = new String(bytes, tailStart, bytes.length - tailStart, StandardCharsets.ISO_8859_1);
-        if (!tail.contains("%%EOF")) {
-            return false;
-        }
-
-        String whole = bytes.length <= 256 * 1024
-                ? new String(bytes, StandardCharsets.ISO_8859_1)
-                : head + tail;
-        boolean hasObjects = whole.contains(" obj") && whole.contains("endobj");
-        boolean hasXrefOrRoot = whole.contains("xref") || whole.contains("/Root") || whole.contains("/Type");
-        return hasObjects || hasXrefOrRoot;
     }
 
     private static String detectImageFormat(byte[] bytes) {
@@ -123,7 +117,7 @@ public final class FileContentValidator {
             return canDecodeImageIO(bytes) ? "image/gif" : "";
         }
         if (isWebp(bytes)) {
-            return "image/webp";
+            return canDecodeImageIO(bytes) ? "image/webp" : "";
         }
         return "";
     }
@@ -170,6 +164,9 @@ public final class FileContentValidator {
         if (b.length < 16) {
             return false;
         }
+        long declaredSize = Integer.toUnsignedLong(java.nio.ByteBuffer.wrap(b, 4, 4)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt());
+        if (declaredSize + 8 != b.length) return false;
         String riff = new String(b, 0, 4, StandardCharsets.US_ASCII);
         String webp = new String(b, 8, 4, StandardCharsets.US_ASCII);
         if (!riff.equals("RIFF") || !webp.equals("WEBP")) {
@@ -202,4 +199,3 @@ public final class FileContentValidator {
         return "";
     }
 }
-

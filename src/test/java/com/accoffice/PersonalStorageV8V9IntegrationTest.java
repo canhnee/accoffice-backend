@@ -461,6 +461,30 @@ class PersonalStorageV8V9IntegrationTest {
     }
 
     @Test
+    void trashPaginatesAcrossFoldersAndMoreThanOneHundredFiles() {
+        var id = seedUser("trash_pages", UserRole.USER).getId();
+        var folder = personal.createFolder(id, null, "Archived");
+        db.sql("""
+                INSERT INTO files(section, prefix_path, name, mime, size, minio_key, is_internal, ready,
+                                  scope, owner_id, status, deleted_at, purge_after)
+                SELECT 'personal', '', 'file-' || i, 'text/plain', 1, 'trash-pages/' || i, true, false,
+                       'PERSONAL', ?, 'TRASH', now(), now() + interval '30 days'
+                FROM generate_series(1, 103) i
+                """).param(id).update();
+        personal.moveToTrash(id, new PersonalStorageService.TrashMoveRequest(null, List.of(folder.id())));
+        var seen = new java.util.HashSet<Long>();
+        for (int page = 0; page < 6; page++) {
+            var trash = personal.listTrash(id, page, 20);
+            assertEquals(104, trash.totalElements());
+            assertEquals(6, trash.totalPages());
+            assertEquals(page == 0 ? 1 : 0, trash.folders().size());
+            assertEquals(page == 5 ? 4 : 20, trash.folders().size() + trash.files().size());
+            trash.files().forEach(file -> assertTrue(seen.add(file.id())));
+        }
+        assertEquals(103, seen.size());
+    }
+
+    @Test
     void listFilesRootVsAllFoldersAndGeneratedPagination() {
         User an = seedUser("page_an", UserRole.USER);
         var folder = personal.createFolder(an.getId(), null, "SubFolder");
@@ -642,7 +666,7 @@ class PersonalStorageV8V9IntegrationTest {
         StoredFile stuck = files.findById(saved.id()).orElseThrow();
         assertEquals("PURGING", stuck.getStatus());
 
-        var trash = personal.listTrash(u.getId());
+        var trash = personal.listTrash(u.getId(), 0, 20);
         assertTrue(trash.files().stream().anyMatch(f -> f.id().equals(saved.id()) && "PURGING".equals(f.status())));
 
         assertThrows(BusinessException.class, () -> personal.restoreFromTrash(

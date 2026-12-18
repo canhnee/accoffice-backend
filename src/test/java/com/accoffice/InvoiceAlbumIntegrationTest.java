@@ -62,9 +62,13 @@ class InvoiceAlbumIntegrationTest {
         return out.toByteArray();
     }
 
-    private static byte[] validPdf() {
-        return "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
-                .getBytes(StandardCharsets.UTF_8);
+    private static byte[] validPdf() throws java.io.IOException {
+        try (var pdf = new org.apache.pdfbox.pdmodel.PDDocument()) {
+            pdf.addPage(new org.apache.pdfbox.pdmodel.PDPage());
+            var out = new ByteArrayOutputStream();
+            pdf.save(out);
+            return out.toByteArray();
+        }
     }
 
     private User seedUser(String username, UserRole role) {
@@ -390,6 +394,18 @@ class InvoiceAlbumIntegrationTest {
         MockMultipartFile meta = new MockMultipartFile("metadata", "", MediaType.APPLICATION_JSON_VALUE,
                 json.writeValueAsBytes(Map.of("provider", "BKAV", "groupName", "GTGT", "title", "Test Validation")));
 
+        byte[] pdf = validPdf();
+        var cut = new ByteArrayOutputStream();
+        cut.write(pdf, 0, 40);
+        cut.write(pdf, pdf.length - 48, 48);
+        for (var broken : java.util.List.of(
+                new MockMultipartFile("quotePdf", "cut.pdf", "application/pdf", cut.toByteArray()),
+                new MockMultipartFile("image", "cut.webp", "image/webp",
+                        "RIFF1234WEBPVP8L".getBytes(StandardCharsets.US_ASCII)))) {
+            http.perform(multipart("/api/einvoice/album").file(meta).file(broken)
+                    .header("Authorization", "Bearer " + adminToken)).andExpect(status().isBadRequest());
+        }
+
         // 1. TXT renamed to .pdf -> 400 and no MinIO putBytes
         http.perform(multipart("/api/einvoice/album")
                         .file(meta)
@@ -438,10 +454,8 @@ class InvoiceAlbumIntegrationTest {
 
         verify(adapter, never()).putBytes(anyString(), any(), anyString(), anyString());
 
-        // Valid WEBP header accepted cleanly
-        byte[] webpBytes = new byte[]{
-                'R', 'I', 'F', 'F', 12, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0, 0, 0, 0
-        };
+        // A real 2x2 WebP encoded by Chromium.
+        byte[] webpBytes = java.util.Base64.getDecoder().decode("UklGRgYCAABXRUJQVlA4WAoAAAAgAAAAAQAAAQAASUNDUMgBAAAAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADZWUDggGAAAADABAJ0BKgIAAgABQCYlpAADcAD+/TZoAA==");
         http.perform(multipart("/api/einvoice/album")
                         .file(meta)
                         .file(new MockMultipartFile("image", "ok.webp", "image/webp", webpBytes))

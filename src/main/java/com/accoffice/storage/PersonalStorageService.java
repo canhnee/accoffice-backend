@@ -72,7 +72,7 @@ public class PersonalStorageService {
     public record CleanupPreviewItem(Long fileId, String name, int version, long size, String status) {}
     public record CleanupPreviewResponse(String confirmationToken, OffsetDateTime expiresAt, List<CleanupPreviewItem> items, long estimatedFreedBytes) {}
     public record CleanupConfirmResponse(int deletedCount, long actualFreedBytes, List<Long> failedFileIds) {}
-    public record TrashListResponse(List<FolderDto> folders, List<PersonalFileDto> files) {}
+    public record TrashListResponse(List<FolderDto> folders, List<PersonalFileDto> files, long totalElements, int totalPages) {}
     public record DocDraftRequest(Long id, Long templateId, String title, Long folderId, JsonNode payload) {}
 
     private final StoredFileRepository files;
@@ -224,6 +224,11 @@ public class PersonalStorageService {
     }
 
     public PersonalFilePage listFiles(Long userId, Long folderId, String status, String sourceModule, String q, int page, int size) {
+        return fileWindow(userId, folderId, status, sourceModule, q, page, size, 0, 0);
+    }
+
+    private PersonalFilePage fileWindow(Long userId, Long folderId, String status, String sourceModule, String q,
+                                        int page, int size, long leadingCount, int leadingOnPage) {
         int safePage = Math.max(0, page);
         int safeSize = Math.min(Math.max(size, 1), 100);
 
@@ -278,7 +283,7 @@ public class PersonalStorageService {
                 LEFT JOIN folders d ON d.id = f.folder_id
                 """ + where + " ORDER BY f.created_at DESC, f.id DESC LIMIT ? OFFSET ?");
         for (Object p : params) listSpec = listSpec.param(p);
-        listSpec = listSpec.param(safeSize).param((long) safePage * safeSize);
+        listSpec = listSpec.param(safeSize - leadingOnPage).param(Math.max(0L, (long) safePage * safeSize - leadingCount));
 
         List<PersonalFileDto> items = listSpec.query((rs, rowNum) -> {
             String meta = rs.getString("meta_text");
@@ -647,11 +652,17 @@ public class PersonalStorageService {
         return Map.of("movedFiles", movedFiles, "movedFolders", movedFolders);
     }
 
-    public TrashListResponse listTrash(Long userId) {
-        List<FolderDto> trashFolders = folders.findByOwnerIdAndScopeAndStatusOrderByPathAsc(userId, "PERSONAL", "TRASH")
-                .stream().map(this::toFolderDto).toList();
-        List<PersonalFileDto> trashFiles = listFiles(userId, null, "TRASH_AND_PURGING", null, null, 0, 100).items();
-        return new TrashListResponse(trashFolders, trashFiles);
+    public TrashListResponse listTrash(Long userId, int page, int size) {
+        int pageSize = Math.min(100, Math.max(1, size));
+        int pageIndex = Math.max(0, page);
+        var folderPage = folders.findByOwnerIdAndScopeAndStatusOrderByPathAscIdAsc(
+                userId, "PERSONAL", "TRASH", org.springframework.data.domain.PageRequest.of(pageIndex, pageSize));
+        var trashFolders = folderPage.getContent().stream().map(this::toFolderDto).toList();
+        // Folders precede files, including the page where the two lists meet.
+        var trashFiles = fileWindow(userId, null, "TRASH_AND_PURGING", null, null, pageIndex, pageSize,
+                folderPage.getTotalElements(), trashFolders.size());
+        long total = folderPage.getTotalElements() + trashFiles.totalElements();
+        return new TrashListResponse(trashFolders, trashFiles.items(), total, (int) Math.ceil((double) total / pageSize));
     }
 
     @Transactional

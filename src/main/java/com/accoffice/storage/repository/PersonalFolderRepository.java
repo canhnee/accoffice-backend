@@ -11,6 +11,9 @@ import java.util.List;
 import java.util.Optional;
 
 public interface PersonalFolderRepository extends JpaRepository<PersonalFolder, Long> {
+    org.springframework.data.domain.Page<PersonalFolder> findByOwnerIdAndScopeAndStatusOrderByPathAscIdAsc(
+            Long ownerId, String scope, String status, org.springframework.data.domain.Pageable pageable);
+
     List<PersonalFolder> findByOwnerIdAndScopeAndStatusOrderByPathAsc(Long ownerId, String scope, String status);
 
     Optional<PersonalFolder> findByIdAndOwnerIdAndScope(Long id, Long ownerId, String scope);

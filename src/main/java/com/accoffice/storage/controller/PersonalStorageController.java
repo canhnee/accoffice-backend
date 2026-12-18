@@ -159,8 +159,11 @@ public class PersonalStorageController {
     }
 
     @GetMapping("/trash")
-    public ApiResponse<PersonalStorageService.TrashListResponse> listTrash(@AuthenticationPrincipal UserPrincipal actor) {
-        return ApiResponse.success(personal.listTrash(actor.id()));
+    public ApiResponse<PersonalStorageService.TrashListResponse> listTrash(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "100") int size,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(personal.listTrash(actor.id(), page, size));
     }
 
     @PostMapping("/trash/{id}/restore")

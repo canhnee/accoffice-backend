@@ -4,6 +4,7 @@ import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
+import com.accoffice.storage.FileContentValidator;
 import com.accoffice.storage.MinioStorageAdapter;
 import com.accoffice.storage.PersonalStorageService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -110,10 +111,20 @@ public class PersonalStorageController {
         if (file == null || file.isEmpty()) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Tệp kết quả rỗng.");
         }
+        byte[] bytes = file.getBytes();
+        String effectiveName = (fileName != null && !fileName.isBlank()) ? fileName.strip()
+                : (file.getOriginalFilename() != null ? file.getOriginalFilename() : "output");
+        String lower = effectiveName.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".pdf")) {
+            FileContentValidator.validatePdf(bytes, effectiveName, file.getContentType(), 50L * 1024 * 1024);
+        } else if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".webp") || lower.endsWith(".gif")) {
+            FileContentValidator.validateImage(bytes, effectiveName, file.getContentType(), 50L * 1024 * 1024);
+        }
         return ApiResponse.success(personal.saveBytesToPersonal(
                 actor.id(), folderId, fileName,
                 file.getContentType() != null ? file.getContentType() : "application/octet-stream",
-                file.getBytes(), retention, sourceModule, conflictPolicy, idempotencyKey, null));
+                bytes, retention, sourceModule, conflictPolicy, idempotencyKey, null));
     }
 
     @GetMapping("/files/{id}/content")

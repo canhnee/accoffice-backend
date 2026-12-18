@@ -78,8 +78,11 @@ public class StorageCleanupJob {
                         SELECT 1 FROM templates WHERE minio_key = ?
                     ) OR EXISTS(
                         SELECT 1 FROM signing_history WHERE minio_key = ?
+                    ) OR EXISTS(
+                        SELECT 1 FROM invoice_album_items
+                        WHERE sample_image_key = ? OR quote_pdf_key = ?
                     )
-                    """).param(key).param(key).param(key).query(Boolean.class).single());
+                    """).param(key).param(key).param(key).param(key).param(key).query(Boolean.class).single());
 
             if (stillReferenced) {
                 tx.executeWithoutResult(s ->
@@ -145,6 +148,27 @@ public class StorageCleanupJob {
                     }
                 }
             });
+        }
+    }
+
+    public void deleteCommittedKeysBestEffort(List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        for (String key : keys) {
+            if (key == null || key.isBlank()) {
+                continue;
+            }
+            try {
+                adapter.deleteObject(key);
+                tx.executeWithoutResult(s ->
+                        db.sql("DELETE FROM library_cleanup WHERE object_key = ?").param(key).update());
+            } catch (RuntimeException ex) {
+                log.warn("Không thể xóa ngay object MinIO {} sau khi commit, giữ trong outbox để thử lại: {}", key, ex.getMessage());
+                tx.executeWithoutResult(s -> db.sql(
+                        "UPDATE library_cleanup SET remove_after = now() + interval '10 minutes' WHERE object_key = ?")
+                        .param(key).update());
+            }
         }
     }
 }

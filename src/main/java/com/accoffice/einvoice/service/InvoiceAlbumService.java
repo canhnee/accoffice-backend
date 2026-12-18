@@ -8,11 +8,15 @@ import com.accoffice.einvoice.dto.InvoiceAlbumItemResponse;
 import com.accoffice.einvoice.dto.InvoiceAlbumMetadata;
 import com.accoffice.einvoice.model.InvoiceAlbumItem;
 import com.accoffice.einvoice.repository.InvoiceAlbumItemRepository;
+import com.accoffice.storage.FileContentValidator;
 import com.accoffice.storage.MinioStorageAdapter;
+import com.accoffice.storage.StorageCleanupJob;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -20,7 +24,6 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -29,17 +32,12 @@ public class InvoiceAlbumService {
 
     private static final long MAX_IMAGE_BYTES = 10L * 1024 * 1024;
     private static final long MAX_PDF_BYTES = 50L * 1024 * 1024;
-    private static final Set<String> ALLOWED_IMAGE_MIMES = Set.of(
-            "image/png",
-            "image/jpeg",
-            "image/webp",
-            "image/gif"
-    );
 
     public record BinaryStream(String filename, String contentType, Long size, InputStream stream) {}
 
     private final InvoiceAlbumItemRepository repository;
     private final MinioStorageAdapter storageAdapter;
+    private final StorageCleanupJob cleanupJob;
     private final ApplicationEventPublisher events;
 
     @Transactional(readOnly = true)
@@ -98,6 +96,7 @@ public class InvoiceAlbumService {
             if (validatedImage != null) {
                 String key = "einvoice-album/images/" + UUID.randomUUID() + "-" + sanitizeFilename(validatedImage.filename());
                 storageAdapter.putBytes(key, validatedImage.bytes(), validatedImage.mime(), "Không thể lưu ảnh mẫu hóa đơn lên MinIO.");
+                cleanupJob.enqueueCleanupOnRollback(key);
                 uploadedKeys.add(key);
                 item.setSampleImageKey(key);
                 item.setSampleImageName(validatedImage.filename());
@@ -107,6 +106,7 @@ public class InvoiceAlbumService {
             if (validatedPdf != null) {
                 String key = "einvoice-album/quotes/" + UUID.randomUUID() + "-" + sanitizeFilename(validatedPdf.filename());
                 storageAdapter.putBytes(key, validatedPdf.bytes(), "application/pdf", "Không thể lưu tệp báo giá PDF lên MinIO.");
+                cleanupJob.enqueueCleanupOnRollback(key);
                 uploadedKeys.add(key);
                 item.setQuotePdfKey(key);
                 item.setQuotePdfName(validatedPdf.filename());
@@ -122,7 +122,11 @@ public class InvoiceAlbumService {
             ));
             return InvoiceAlbumItemResponse.from(saved);
         } catch (RuntimeException ex) {
-            cleanupQuietly(uploadedKeys);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                for (String key : uploadedKeys) {
+                    cleanupJob.enqueueCleanupInNewTx(key, 0);
+                }
+            }
             throw ex;
         }
     }
@@ -152,6 +156,7 @@ public class InvoiceAlbumService {
                 }
                 String key = "einvoice-album/images/" + UUID.randomUUID() + "-" + sanitizeFilename(validatedImage.filename());
                 storageAdapter.putBytes(key, validatedImage.bytes(), validatedImage.mime(), "Không thể lưu ảnh mẫu hóa đơn lên MinIO.");
+                cleanupJob.enqueueCleanupOnRollback(key);
                 newlyUploadedKeys.add(key);
                 item.setSampleImageKey(key);
                 item.setSampleImageName(validatedImage.filename());
@@ -171,6 +176,7 @@ public class InvoiceAlbumService {
                 }
                 String key = "einvoice-album/quotes/" + UUID.randomUUID() + "-" + sanitizeFilename(validatedPdf.filename());
                 storageAdapter.putBytes(key, validatedPdf.bytes(), "application/pdf", "Không thể lưu tệp báo giá PDF lên MinIO.");
+                cleanupJob.enqueueCleanupOnRollback(key);
                 newlyUploadedKeys.add(key);
                 item.setQuotePdfKey(key);
                 item.setQuotePdfName(validatedPdf.filename());
@@ -185,16 +191,23 @@ public class InvoiceAlbumService {
             }
 
             InvoiceAlbumItem saved = repository.saveAndFlush(item);
+            for (String oldKey : keysToDeleteAfterSave) {
+                cleanupJob.enqueueCleanup(oldKey, 0);
+            }
             events.publishEvent(new ActivityEvent(
                     actor.id(),
                     "UPDATE_INVOICE_ALBUM",
                     "Cập nhật mẫu hóa đơn #" + saved.getId() + " (" + saved.getProvider() + " - " + saved.getTitle() + ")",
                     ip
             ));
-            cleanupQuietly(keysToDeleteAfterSave);
+            deleteAfterCommit(keysToDeleteAfterSave);
             return InvoiceAlbumItemResponse.from(saved);
         } catch (RuntimeException ex) {
-            cleanupQuietly(newlyUploadedKeys);
+            if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+                for (String key : newlyUploadedKeys) {
+                    cleanupJob.enqueueCleanupInNewTx(key, 0);
+                }
+            }
             throw ex;
         }
     }
@@ -214,13 +227,16 @@ public class InvoiceAlbumService {
         repository.delete(item);
         repository.flush();
 
-        cleanupQuietly(keysToDelete);
+        for (String oldKey : keysToDelete) {
+            cleanupJob.enqueueCleanup(oldKey, 0);
+        }
         events.publishEvent(new ActivityEvent(
                 actor.id(),
                 "DELETE_INVOICE_ALBUM",
                 "Xóa mẫu hóa đơn #" + id + " (" + summary + ")",
                 ip
         ));
+        deleteAfterCommit(keysToDelete);
     }
 
     private InvoiceAlbumItem getItem(Long id) {
@@ -237,63 +253,45 @@ public class InvoiceAlbumService {
     }
 
     private ValidatedImage validateImage(MultipartFile image) {
-        if (image == null || image.isEmpty()) {
+        if (image == null) {
             return null;
+        }
+        if (image.isEmpty()) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "Ảnh mẫu không được để trống.");
         }
         if (image.getSize() > MAX_IMAGE_BYTES) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Ảnh mẫu vượt quá giới hạn 10MB.");
         }
-        String mime = normalizeImageMime(image.getContentType(), image.getOriginalFilename());
-        if (!ALLOWED_IMAGE_MIMES.contains(mime)) {
-            throw new BusinessException(ErrorCode.INVALID_INPUT, "Ảnh mẫu chỉ hỗ trợ định dạng PNG, JPG, WEBP hoặc GIF.");
-        }
         String filename = resolveFilename(image.getOriginalFilename(), "sample-image");
+        byte[] bytes;
         try {
-            return new ValidatedImage(filename, mime, image.getBytes());
+            bytes = image.getBytes();
         } catch (IOException ex) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Không đọc được dữ liệu ảnh mẫu.");
         }
+        String actualMime = FileContentValidator.validateImage(bytes, filename, image.getContentType(), MAX_IMAGE_BYTES);
+        return new ValidatedImage(filename, actualMime, bytes);
     }
 
     private ValidatedPdf validatePdf(MultipartFile quotePdf) {
-        if (quotePdf == null || quotePdf.isEmpty()) {
+        if (quotePdf == null) {
             return null;
+        }
+        if (quotePdf.isEmpty()) {
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "Tệp báo giá PDF không được để trống.");
         }
         if (quotePdf.getSize() > MAX_PDF_BYTES) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Tệp báo giá PDF vượt quá giới hạn 50MB.");
         }
-        String contentType = quotePdf.getContentType() == null ? "" : quotePdf.getContentType().toLowerCase(Locale.ROOT);
-        String originalName = quotePdf.getOriginalFilename() == null ? "" : quotePdf.getOriginalFilename();
-        boolean isPdf = contentType.equals("application/pdf") || originalName.toLowerCase(Locale.ROOT).endsWith(".pdf");
-        if (!isPdf) {
-            throw new BusinessException(ErrorCode.INVALID_INPUT, "Tệp báo giá phải có định dạng PDF.");
-        }
-        String filename = resolveFilename(originalName, "bao-gia.pdf");
+        String filename = resolveFilename(quotePdf.getOriginalFilename(), "bao-gia.pdf");
+        byte[] bytes;
         try {
-            return new ValidatedPdf(filename, quotePdf.getBytes());
+            bytes = quotePdf.getBytes();
         } catch (IOException ex) {
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Không đọc được dữ liệu tệp báo giá PDF.");
         }
-    }
-
-    private String normalizeImageMime(String contentType, String originalFilename) {
-        if (contentType != null && !contentType.isBlank()) {
-            String lower = contentType.toLowerCase(Locale.ROOT).strip();
-            if (lower.equals("image/jpg")) {
-                return "image/jpeg";
-            }
-            if (ALLOWED_IMAGE_MIMES.contains(lower)) {
-                return lower;
-            }
-        }
-        if (originalFilename != null) {
-            String lower = originalFilename.toLowerCase(Locale.ROOT);
-            if (lower.endsWith(".png")) return "image/png";
-            if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-            if (lower.endsWith(".webp")) return "image/webp";
-            if (lower.endsWith(".gif")) return "image/gif";
-        }
-        return "";
+        FileContentValidator.validatePdf(bytes, filename, quotePdf.getContentType(), MAX_PDF_BYTES);
+        return new ValidatedPdf(filename, bytes);
     }
 
     private String resolveFilename(String original, String fallback) {
@@ -313,13 +311,20 @@ public class InvoiceAlbumService {
         return filename.replaceAll("[^a-zA-Z0-9._-]", "_");
     }
 
-    private void cleanupQuietly(List<String> keys) {
-        for (String key : keys) {
-            try {
-                storageAdapter.deleteObject(key);
-            } catch (Exception ignored) {
-                // Best-effort cleanup so primary error or operation result is preserved
-            }
+    private void deleteAfterCommit(List<String> keys) {
+        if (keys.isEmpty()) {
+            return;
+        }
+        List<String> copy = List.copyOf(keys);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    cleanupJob.deleteCommittedKeysBestEffort(copy);
+                }
+            });
+        } else {
+            cleanupJob.deleteCommittedKeysBestEffort(copy);
         }
     }
 

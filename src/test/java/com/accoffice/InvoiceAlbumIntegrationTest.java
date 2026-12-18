@@ -6,6 +6,8 @@ import com.accoffice.auth.model.UserRole;
 import com.accoffice.auth.repository.UserRepository;
 import com.accoffice.einvoice.repository.InvoiceAlbumItemRepository;
 import com.accoffice.storage.MinioStorageAdapter;
+import com.accoffice.storage.StorageCleanupJob;
+import com.accoffice.storage.StorageCoreService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.minio.GetObjectResponse;
@@ -17,14 +19,18 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.transaction.annotation.Transactional;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,7 +50,22 @@ class InvoiceAlbumIntegrationTest {
     @Autowired PasswordEncoder encoder;
     @Autowired InvoiceAlbumItemRepository albumRepo;
     @Autowired ActivityLogRepository activityRepo;
+    @Autowired StorageCleanupJob cleanupJob;
+    @Autowired StorageCoreService storageCore;
+    @Autowired JdbcClient db;
     @MockBean MinioStorageAdapter adapter;
+
+    private static byte[] validPng() throws Exception {
+        BufferedImage img = new BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(img, "png", out);
+        return out.toByteArray();
+    }
+
+    private static byte[] validPdf() {
+        return "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+                .getBytes(StandardCharsets.UTF_8);
+    }
 
     private User seedUser(String username, UserRole role) {
         User u = new User();
@@ -71,12 +92,12 @@ class InvoiceAlbumIntegrationTest {
     }
 
     @Test
-    @Transactional
     void adminCrudUserReadAndForbiddenWriteAndMinioAdapterCalls() throws Exception {
-        seedUser("inv_admin", UserRole.ADMIN);
-        seedUser("inv_user", UserRole.USER);
-        String adminToken = login("inv_admin");
-        String userToken = login("inv_user");
+        String suffix = UUID.randomUUID().toString().substring(0, 6);
+        seedUser("inv_admin_" + suffix, UserRole.ADMIN);
+        seedUser("inv_user_" + suffix, UserRole.USER);
+        String adminToken = login("inv_admin_" + suffix);
+        String userToken = login("inv_user_" + suffix);
 
         // Unauthenticated blocked with 401
         http.perform(get("/api/einvoice/album"))
@@ -90,8 +111,8 @@ class InvoiceAlbumIntegrationTest {
                 .andExpect(jsonPath("$.data.code").value("TK-001"))
                 .andExpect(jsonPath("$.data.status").value("READY_TO_IMPLEMENT"));
 
-        byte[] pngBytes = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
-        byte[] pdfBytes = "%PDF-1.4\n%test\n".getBytes(StandardCharsets.UTF_8);
+        byte[] pngBytes = validPng();
+        byte[] pdfBytes = validPdf();
 
         MockMultipartFile metadataPart = new MockMultipartFile(
                 "metadata",
@@ -218,8 +239,8 @@ class InvoiceAlbumIntegrationTest {
                         .header("Authorization", "Bearer " + userToken))
                 .andExpect(status().isForbidden());
 
-        // ADMIN updates item and replaces image -> old image deleted
-        byte[] newPngBytes = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x01, 0x02};
+        // ADMIN updates item and replaces image -> old image deleted after commit
+        byte[] newPngBytes = validPng();
         MockMultipartFile newImagePart = new MockMultipartFile(
                 "image",
                 "sample-v2.png",
@@ -256,5 +277,177 @@ class InvoiceAlbumIntegrationTest {
         assertTrue(actions.contains("CREATE_INVOICE_ALBUM"));
         assertTrue(actions.contains("UPDATE_INVOICE_ALBUM"));
         assertTrue(actions.contains("DELETE_INVOICE_ALBUM"));
+    }
+
+    @Test
+    void invoiceAlbumOutboxConsistencyAndReconcileAndRetry() throws Exception {
+        reset(adapter);
+        String suffix = UUID.randomUUID().toString().substring(0, 6);
+        seedUser("inv_cons_adm_" + suffix, UserRole.ADMIN);
+        String adminToken = login("inv_cons_adm_" + suffix);
+
+        byte[] pngBytes = validPng();
+        byte[] pdfBytes = validPdf();
+
+        MockMultipartFile meta = new MockMultipartFile("metadata", "", MediaType.APPLICATION_JSON_VALUE,
+                json.writeValueAsBytes(Map.of("provider", "VNPT", "groupName", "GTGT", "title", "Mau Outbox " + suffix)));
+        var res = http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("image", "a.png", MediaType.IMAGE_PNG_VALUE, pngBytes))
+                        .file(new MockMultipartFile("quotePdf", "q.pdf", MediaType.APPLICATION_PDF_VALUE, pdfBytes))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        long itemId = json.readTree(res.getResponse().getContentAsString()).get("data").get("id").asLong();
+        var item = albumRepo.findById(itemId).orElseThrow();
+        String imgKey = item.getSampleImageKey();
+        String pdfKey = item.getQuotePdfKey();
+
+        // Reconcile must recognize active album objects (not orphaned, and detected if missing in MinIO)
+        when(adapter.listObjectSizes("")).thenReturn(Map.of(imgKey, (long) pngBytes.length, pdfKey, (long) pdfBytes.length));
+        var reportClean = storageCore.reconcileReportOnly();
+        assertFalse(reportClean.orphanedInMinioKeys().contains(imgKey));
+        assertFalse(reportClean.orphanedInMinioKeys().contains(pdfKey));
+        assertFalse(reportClean.missingInMinioKeys().contains(imgKey));
+
+        when(adapter.listObjectSizes("")).thenReturn(Map.of());
+        var reportMissing = storageCore.reconcileReportOnly();
+        assertTrue(reportMissing.missingInMinioKeys().contains(imgKey));
+        assertTrue(reportMissing.missingInMinioKeys().contains(pdfKey));
+
+        // Update rollback (title > 200 chars violates DB constraint / validation or invalid state):
+        // Simulate DB failure on update with valid new image -> old image MUST NOT be deleted, new image queued for cleanup
+        MockMultipartFile tooLongTitleMeta = new MockMultipartFile("metadata", "", MediaType.APPLICATION_JSON_VALUE,
+                json.writeValueAsBytes(Map.of("provider", "VNPT", "groupName", "GTGT", "title", "X".repeat(256))));
+        http.perform(multipart("/api/einvoice/album/{id}", itemId)
+                        .file(tooLongTitleMeta)
+                        .file(new MockMultipartFile("image", "b.png", MediaType.IMAGE_PNG_VALUE, pngBytes))
+                        .with(req -> {
+                            req.setMethod("PUT");
+                            return req;
+                        })
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+        verify(adapter, never()).deleteObject(imgKey);
+
+        // Simulate real DB rollback during update via a temporary trigger/constraint on invoice_album_items
+        db.sql("ALTER TABLE invoice_album_items ADD CONSTRAINT chk_test_no_rollback_word CHECK (title <> 'TRIGGER_ROLLBACK')").update();
+        try {
+            MockMultipartFile rollbackMeta = new MockMultipartFile("metadata", "", MediaType.APPLICATION_JSON_VALUE,
+                    json.writeValueAsBytes(Map.of("provider", "VNPT", "groupName", "GTGT", "title", "TRIGGER_ROLLBACK")));
+            http.perform(multipart("/api/einvoice/album/{id}", itemId)
+                            .file(rollbackMeta)
+                            .file(new MockMultipartFile("image", "b.png", MediaType.IMAGE_PNG_VALUE, pngBytes))
+                            .with(req -> {
+                                req.setMethod("PUT");
+                                return req;
+                            })
+                            .header("Authorization", "Bearer " + adminToken))
+                    .andExpect(status().isConflict());
+            // Old image MUST NOT be deleted when DB rolled back!
+            verify(adapter, never()).deleteObject(imgKey);
+            // New uploaded object was queued in library_cleanup on rollback
+            Integer queued = db.sql("SELECT COUNT(*) FROM library_cleanup WHERE object_key LIKE 'einvoice-album/images/%'")
+                    .query(Integer.class).single();
+            assertTrue(queued != null && queued >= 1);
+            cleanupJob.processOutboxBatch();
+            // Active imgKey is still referenced, so processOutboxBatch must NOT delete it
+            verify(adapter, never()).deleteObject(imgKey);
+        } finally {
+            db.sql("ALTER TABLE invoice_album_items DROP CONSTRAINT IF EXISTS chk_test_no_rollback_word").update();
+        }
+
+        // Delete succeeds in DB even when MinIO fails transiently -> outbox retains keys and retries later
+        doThrow(new RuntimeException("MinIO down")).when(adapter).deleteObject(anyString());
+        http.perform(delete("/api/einvoice/album/{id}", itemId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+        assertFalse(albumRepo.findById(itemId).isPresent());
+        Integer pendingCleanup = db.sql("SELECT COUNT(*) FROM library_cleanup WHERE object_key IN (?, ?)")
+                .param(imgKey).param(pdfKey).query(Integer.class).single();
+        assertEquals(2, pendingCleanup);
+
+        // Retry after MinIO recovers (force remove_after <= now for test)
+        db.sql("UPDATE library_cleanup SET remove_after = now() - interval '1 second' WHERE object_key IN (?, ?)")
+                .param(imgKey).param(pdfKey).update();
+        doNothing().when(adapter).deleteObject(anyString());
+        int retried = cleanupJob.processOutboxBatch();
+        assertTrue(retried >= 2);
+        verify(adapter, times(2)).deleteObject(imgKey);
+        verify(adapter, times(2)).deleteObject(pdfKey);
+
+        // Idempotent second run
+        assertEquals(0, cleanupJob.processOutboxBatch());
+    }
+
+    @Test
+    void rejectsInvalidPdfAndFakeImagesBeforeMinioUpload() throws Exception {
+        reset(adapter);
+        String suffix = UUID.randomUUID().toString().substring(0, 6);
+        seedUser("inv_val_adm_" + suffix, UserRole.ADMIN);
+        String adminToken = login("inv_val_adm_" + suffix);
+
+        MockMultipartFile meta = new MockMultipartFile("metadata", "", MediaType.APPLICATION_JSON_VALUE,
+                json.writeValueAsBytes(Map.of("provider", "BKAV", "groupName", "GTGT", "title", "Test Validation")));
+
+        // 1. TXT renamed to .pdf -> 400 and no MinIO putBytes
+        http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("quotePdf", "invalid.pdf", MediaType.APPLICATION_PDF_VALUE,
+                                "plain text disguised as pdf".getBytes(StandardCharsets.UTF_8)))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+
+        // 2. Truncated PDF -> 400
+        http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("quotePdf", "trunc.pdf", MediaType.APPLICATION_PDF_VALUE,
+                                "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\n".getBytes(StandardCharsets.UTF_8)))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+
+        // 3. Fake PNG (text content) -> 400
+        http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("image", "fake.png", MediaType.IMAGE_PNG_VALUE,
+                                "not a png".getBytes(StandardCharsets.UTF_8)))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+
+        // 4. PNG bytes with .jpg extension/MIME -> 400
+        http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("image", "mismatch.jpg", MediaType.IMAGE_JPEG_VALUE, validPng()))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+
+        // 5. Empty 0-byte PDF -> 400
+        http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("quotePdf", "empty.pdf", MediaType.APPLICATION_PDF_VALUE, new byte[0]))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+
+        // 6. Personal storage save-result also rejects fake PDF
+        http.perform(multipart("/api/me/files/save-result")
+                        .file(new MockMultipartFile("file", "fake-sign.pdf", MediaType.APPLICATION_PDF_VALUE,
+                                "not pdf".getBytes(StandardCharsets.UTF_8)))
+                        .param("fileName", "fake-sign.pdf")
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isBadRequest());
+
+        verify(adapter, never()).putBytes(anyString(), any(), anyString(), anyString());
+
+        // Valid WEBP header accepted cleanly
+        byte[] webpBytes = new byte[]{
+                'R', 'I', 'F', 'F', 12, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0, 0, 0, 0
+        };
+        http.perform(multipart("/api/einvoice/album")
+                        .file(meta)
+                        .file(new MockMultipartFile("image", "ok.webp", "image/webp", webpBytes))
+                        .file(new MockMultipartFile("quotePdf", "ok.pdf", MediaType.APPLICATION_PDF_VALUE, validPdf()))
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+        verify(adapter, times(2)).putBytes(anyString(), any(), anyString(), anyString());
     }
 }

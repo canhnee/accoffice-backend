@@ -95,9 +95,16 @@ public class StorageCoreService {
     }
 
     public ReconciliationReport reconcileReportOnly() {
-        List<String> dbActiveKeys = db.sql("""
+        List<String> dbActiveKeys = new ArrayList<>(db.sql("""
                 SELECT minio_key FROM files WHERE status IN ('READY', 'TEMPORARY', 'TRASH')
-                """).query(String.class).list();
+                """).query(String.class).list());
+        dbActiveKeys.addAll(db.sql("""
+                SELECT sample_image_key FROM invoice_album_items
+                WHERE sample_image_key IS NOT NULL AND sample_image_key <> ''
+                UNION
+                SELECT quote_pdf_key FROM invoice_album_items
+                WHERE quote_pdf_key IS NOT NULL AND quote_pdf_key <> ''
+                """).query(String.class).list());
 
         Set<String> validKeys = new LinkedHashSet<>(dbActiveKeys);
         validKeys.addAll(db.sql("SELECT minio_key FROM files WHERE status = 'UPLOADING'").query(String.class).list());

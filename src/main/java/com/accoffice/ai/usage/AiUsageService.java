@@ -10,7 +10,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -33,21 +32,24 @@ public class AiUsageService {
         LocalDate day = LocalDate.now(VIETNAM);
         db.sql("INSERT INTO ai_usage_counters(user_id, usage_day) VALUES (?, ?) ON CONFLICT DO NOTHING")
                 .param(userId).param(day).update();
-        Map<String, Object> counter = db.sql("SELECT * FROM ai_usage_counters WHERE user_id=? AND usage_day=? FOR UPDATE")
-                .param(userId).param(day).query().singleRow();
+        CounterRow counter = db.sql("SELECT chat_used, chat_reserved, ocr_used, ocr_reserved FROM ai_usage_counters WHERE user_id=? AND usage_day=? FOR UPDATE")
+                .param(userId).param(day).query((rs, n) -> new CounterRow(rs.getLong("chat_used"), rs.getLong("chat_reserved"),
+                        rs.getLong("ocr_used"), rs.getLong("ocr_reserved"))).single();
 
         var existing = db.sql("SELECT message_id, status FROM ai_usage_logs WHERE user_id=? AND request_id=?")
                 .param(userId).param(requestId).query((rs, n) -> new Reservation(requestId,
                         rs.getObject("message_id", UUID.class), rs.getString("status"), true)).optional();
         if (existing.isPresent()) return existing.get();
 
-        Map<String, Object> quota = db.sql("SELECT enabled, chat_daily_limit, ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
-                .param(userId).query(Map.class).optional().map(m -> (Map<String,Object>) m).orElse(Map.of());
-        if (Boolean.FALSE.equals(quota.get("enabled"))) throw new BusinessException(ErrorCode.FORBIDDEN, "Tính năng AI đang bị tắt cho tài khoản này.");
+        QuotaRow quota = db.sql("SELECT enabled, chat_daily_limit, ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
+                .param(userId).query((rs, n) -> new QuotaRow(rs.getBoolean("enabled"), rs.getLong("chat_daily_limit"),
+                        rs.getLong("ocr_daily_limit"))).optional().orElse(null);
+        if (quota != null && !quota.enabled()) throw new BusinessException(ErrorCode.FORBIDDEN, "Tính năng AI đang bị tắt cho tài khoản này.");
         boolean chat = "CHAT".equals(action);
-        long limit = value(quota.get(chat ? "chat_daily_limit" : "ocr_daily_limit"), chat ? properties.getDailyChatLimit() : properties.getDailyOcrLimit());
-        long used = number(counter.get(chat ? "chat_used" : "ocr_used"));
-        long reserved = number(counter.get(chat ? "chat_reserved" : "ocr_reserved"));
+        long limit = quota == null ? (chat ? properties.getDailyChatLimit() : properties.getDailyOcrLimit())
+                : (chat ? quota.chatLimit() : quota.ocrLimit());
+        long used = chat ? counter.chatUsed() : counter.ocrUsed();
+        long reserved = chat ? counter.chatReserved() : counter.ocrReserved();
         if (used + reserved >= limit) throw new BusinessException(ErrorCode.TOO_MANY_REQUESTS,
                 "Đã dùng hết hạn mức AI hôm nay. Hạn mức sẽ được làm mới lúc 00:00 giờ Việt Nam.");
 
@@ -79,14 +81,16 @@ public class AiUsageService {
 
     public Usage usage(long userId) {
         LocalDate day = LocalDate.now(VIETNAM);
-        Map<String, Object> c = db.sql("SELECT chat_used, chat_reserved, ocr_used, ocr_reserved FROM ai_usage_counters WHERE user_id=? AND usage_day=?")
-                .param(userId).param(day).query(Map.class).optional().map(m -> (Map<String,Object>) m).orElse(Map.of());
-        Map<String, Object> q = db.sql("SELECT chat_daily_limit, ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
-                .param(userId).query(Map.class).optional().map(m -> (Map<String,Object>) m).orElse(Map.of());
-        return new Usage(number(c.get("chat_used")), number(c.get("chat_reserved")),
-                value(q.get("chat_daily_limit"), properties.getDailyChatLimit()),
-                number(c.get("ocr_used")), number(c.get("ocr_reserved")),
-                value(q.get("ocr_daily_limit"), properties.getDailyOcrLimit()), day.toString());
+        CounterRow c = db.sql("SELECT chat_used, chat_reserved, ocr_used, ocr_reserved FROM ai_usage_counters WHERE user_id=? AND usage_day=?")
+                .param(userId).param(day).query((rs, n) -> new CounterRow(rs.getLong("chat_used"), rs.getLong("chat_reserved"),
+                        rs.getLong("ocr_used"), rs.getLong("ocr_reserved"))).optional().orElse(new CounterRow(0, 0, 0, 0));
+        QuotaRow q = db.sql("SELECT enabled, chat_daily_limit, ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
+                .param(userId).query((rs, n) -> new QuotaRow(rs.getBoolean("enabled"), rs.getLong("chat_daily_limit"),
+                        rs.getLong("ocr_daily_limit"))).optional().orElse(null);
+        return new Usage(c.chatUsed(), c.chatReserved(),
+                q == null ? properties.getDailyChatLimit() : q.chatLimit(),
+                c.ocrUsed(), c.ocrReserved(),
+                q == null ? properties.getDailyOcrLimit() : q.ocrLimit(), day.toString());
     }
 
     @Scheduled(fixedDelayString = "${app.ai.reservation-recovery-ms:60000}")
@@ -109,8 +113,8 @@ public class AiUsageService {
     }
 
     private record FinishRow(String action, String status, LocalDate day) {}
-    private static long number(Object n) { return n instanceof Number v ? v.longValue() : 0; }
-    private static long value(Object n, long fallback) { return n instanceof Number v ? v.longValue() : fallback; }
+    private record CounterRow(long chatUsed, long chatReserved, long ocrUsed, long ocrReserved) {}
+    private record QuotaRow(boolean enabled, long chatLimit, long ocrLimit) {}
     private static String safeModel(String model) { return model == null ? null : model.replaceAll("[^a-zA-Z0-9._:/-]", "").substring(0, Math.min(200, model.replaceAll("[^a-zA-Z0-9._:/-]", "").length())); }
     private static String safeError(String value) { return value == null ? null : value.replaceAll("[^A-Z0-9_-]", "").substring(0, Math.min(40, value.replaceAll("[^A-Z0-9_-]", "").length())); }
 }

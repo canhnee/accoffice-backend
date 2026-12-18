@@ -6,7 +6,6 @@ import com.accoffice.library.model.Article;
 import com.accoffice.library.repository.ArticleRepository;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -47,8 +46,7 @@ public class AiKnowledgeService {
     private record Job(long id, long sourceId, long articleId, String version) {}
     private record Chunk(int index, String heading, String text) {}
     private record Candidate(long id, long sourceId, long articleId, String version, String title,
-                             String heading, String content, String folded, String embeddingModel,
-                             String embeddingJson) {}
+                             String heading, String content, String folded, String embeddingModel) {}
     private record Ranked(Candidate candidate, double score) {}
 
     public AiKnowledgeService(JdbcClient db, ArticleRepository articles, AiGatewayClient gateway,
@@ -145,7 +143,7 @@ public class AiKnowledgeService {
         if (foldedQuestion.isBlank()) return List.of();
         List<Candidate> candidates = db.sql("""
                 SELECT c.id, s.id AS source_id, s.source_ref AS article_id, c.source_version, c.title,
-                       c.heading_path, c.content, c.content_folded, c.embedding_model, c.embedding::text AS embedding_json
+                       c.heading_path, c.content, c.content_folded, c.embedding_model
                 FROM ai_document_chunks c JOIN ai_knowledge_sources s ON s.id=c.knowledge_source_id
                 JOIN articles a ON a.id=s.source_ref
                 WHERE s.source_type='ARTICLE' AND s.enabled=TRUE AND s.status='READY'
@@ -155,23 +153,42 @@ public class AiKnowledgeService {
                 """).param(foldedQuestion).param("%" + foldedQuestion + "%").param(foldedQuestion)
                 .query((rs, n) -> new Candidate(rs.getLong("id"), rs.getLong("source_id"), rs.getLong("article_id"),
                 rs.getString("source_version"), rs.getString("title"), rs.getString("heading_path"),
-                rs.getString("content"), rs.getString("content_folded"), rs.getString("embedding_model"), rs.getString("embedding_json"))).list();
-        if (candidates.isEmpty()) return List.of();
-        List<Double> queryVector = List.of();
-        if (!properties.getEmbeddingModel().isBlank() && candidates.stream().anyMatch(c -> properties.getEmbeddingModel().equals(c.embeddingModel()))) {
-            try { queryVector = gateway.embed(question); } catch (RuntimeException ignored) { /* keyword search remains available */ }
-        }
-        List<Double> finalQueryVector = queryVector;
+                rs.getString("content"), rs.getString("content_folded"), rs.getString("embedding_model"))).list();
         var lexical = candidates.stream().map(c -> new Ranked(c, lexicalScore(foldedQuestion, c.folded(), c.title())))
                 .filter(r -> r.score() > 0).sorted(Comparator.comparingDouble(Ranked::score).reversed()).limit(40).toList();
-        var vector = finalQueryVector.isEmpty() ? List.<Ranked>of() : candidates.stream()
-                .filter(c -> properties.getEmbeddingModel().equals(c.embeddingModel()) && c.embeddingJson() != null)
-                .map(c -> new Ranked(c, cosine(finalQueryVector, vector(c.embeddingJson()))))
-                .filter(r -> r.score() > 0).sorted(Comparator.comparingDouble(Ranked::score).reversed()).limit(40).toList();
+        List<Ranked> vector = List.of();
+        String model = properties.getEmbeddingModel();
+        boolean hasVectors = !model.isBlank() && db.sql("SELECT EXISTS(SELECT 1 FROM ai_document_chunks WHERE embedding_model=? AND embedding_vector IS NOT NULL)")
+                .param(model).query(Boolean.class).single();
+        if (hasVectors) {
+            try {
+                List<Double> queryVector = gateway.embed(question);
+                if (!queryVector.isEmpty() && queryVector.size() <= 2_000) {
+                    String vectorLiteral = mapper.writeValueAsString(queryVector);
+                    vector = db.sql("""
+                            SELECT c.id, s.id AS source_id, s.source_ref AS article_id, c.source_version, c.title,
+                                   c.heading_path, c.content, c.content_folded, c.embedding_model,
+                                   c.embedding_vector <=> CAST(? AS vector) AS distance
+                            FROM ai_document_chunks c JOIN ai_knowledge_sources s ON s.id=c.knowledge_source_id
+                            JOIN articles a ON a.id=s.source_ref
+                            WHERE s.source_type='ARTICLE' AND s.enabled=TRUE AND s.status='READY'
+                              AND s.active_version=c.source_version AND c.embedding_vector IS NOT NULL
+                              AND c.embedding_model=? AND vector_dims(c.embedding_vector)=?
+                            ORDER BY c.embedding_vector <=> CAST(? AS vector) LIMIT 40
+                            """).param(vectorLiteral).param(model).param(queryVector.size()).param(vectorLiteral)
+                            .query((rs,n)->new Ranked(new Candidate(rs.getLong("id"),rs.getLong("source_id"),rs.getLong("article_id"),
+                                    rs.getString("source_version"),rs.getString("title"),rs.getString("heading_path"),
+                                    rs.getString("content"),rs.getString("content_folded"),rs.getString("embedding_model")),
+                                    1.0-rs.getDouble("distance"))).list();
+                }
+            } catch (Exception ignored) { /* PostgreSQL full-text remains available when embeddings are unavailable. */ }
+        }
         var ranks = new java.util.LinkedHashMap<Long, Double>();
         addRanks(ranks, lexical);
         addRanks(ranks, vector);
-        var byId = new java.util.HashMap<Long, Candidate>(); candidates.forEach(c -> byId.put(c.id(), c));
+        var byId = new java.util.HashMap<Long, Candidate>();
+        candidates.forEach(c -> byId.put(c.id(), c));
+        vector.forEach(r -> byId.put(r.candidate().id(), r.candidate()));
         return ranks.entrySet().stream().sorted(Map.Entry.<Long, Double>comparingByValue().reversed()).limit(Math.max(1, Math.min(8, topK)))
                 .map(e -> {
                     Candidate c = byId.get(e.getKey());
@@ -296,8 +313,14 @@ public class AiKnowledgeService {
         boolean embeddingsAvailable = !properties.getEmbeddingModel().isBlank();
         if (embeddingsAvailable) {
             try {
+                int dimensions = -1;
                 for (Chunk chunk : chunks) {
-                    vectors.add(mapper.writeValueAsString(gateway.embed("passage: " + chunk.text())));
+                    List<Double> vector = gateway.embed("passage: " + chunk.text());
+                    if(vector.isEmpty()||vector.size()>2_000||(dimensions!=-1&&dimensions!=vector.size())) {
+                        embeddingsAvailable=false; vectors.clear(); break;
+                    }
+                    dimensions=vector.size();
+                    vectors.add(mapper.writeValueAsString(vector));
                     db.sql("UPDATE ai_index_jobs SET updated_at=now() WHERE id=? AND status='PROCESSING'").param(job.id()).update();
                 }
             } catch (Exception ex) { embeddingsAvailable = false; vectors.clear(); }
@@ -315,11 +338,11 @@ public class AiKnowledgeService {
                 Chunk chunk = chunks.get(i);
                 String vectorJson = keywordOnly ? null : vectors.get(i);
                 db.sql("""
-                    INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded,metadata,embedding_model,embedding)
-                    VALUES (?,?,?,?,?,?,?,CAST(? AS jsonb),?,CAST(? AS jsonb))
+                    INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded,metadata,embedding_model,embedding,embedding_vector)
+                    VALUES (?,?,?,?,?,?,?,CAST(? AS jsonb),?,CAST(? AS jsonb),CAST(? AS vector))
                     """).param(job.sourceId()).param(job.version()).param(chunk.index()).param(latest.getTitle()).param(chunk.heading())
                         .param(chunk.text()).param(fold(chunk.text() + " " + latest.getTitle())).param(metadata)
-                        .param(keywordOnly ? null : properties.getEmbeddingModel()).param(vectorJson).update();
+                        .param(keywordOnly ? null : properties.getEmbeddingModel()).param(vectorJson).param(vectorJson).update();
             }
             int activated = db.sql("UPDATE ai_knowledge_sources SET title=?, active_version=?, status='READY', chunk_count=?, last_error=?, updated_at=now() WHERE id=? AND enabled=TRUE")
                     .param(latest.getTitle()).param(job.version()).param(chunks.size()).param(keywordOnly ? "KEYWORD_FALLBACK" : null).param(job.sourceId()).update();
@@ -384,17 +407,6 @@ public class AiKnowledgeService {
         return score;
     }
 
-    private List<Double> vector(String raw) {
-        try { return mapper.readValue(raw, new TypeReference<>() {}); }
-        catch (Exception ex) { return List.of(); }
-    }
-    private static double cosine(List<Double> a, List<Double> b) {
-        if (a.isEmpty() || a.size() != b.size()) return 0;
-        double dot=0, aa=0, bb=0;
-        for (int i=0;i<a.size();i++) { dot += a.get(i)*b.get(i); aa += a.get(i)*a.get(i); bb += b.get(i)*b.get(i); }
-        if (aa == 0 || bb == 0) return 0;
-        return dot / Math.sqrt(aa*bb);
-    }
     private static void addRanks(Map<Long, Double> ranks, List<Ranked> list) {
         for (int i=0;i<list.size();i++) ranks.merge(list.get(i).candidate().id(), 1.0/(60+i+1), Double::sum);
     }

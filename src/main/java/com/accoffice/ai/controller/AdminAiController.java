@@ -94,13 +94,16 @@ public class AdminAiController {
 
     @GetMapping("/quotas/{userId}")
     public ApiResponse<QuotaView> quota(@PathVariable long userId) {
-        Map<String,Object> row=db.sql("SELECT enabled,chat_daily_limit,ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
-                .param(userId).query(Map.class).optional().map(m -> (Map<String,Object>)m).orElse(Map.of());
-        Long chat=nullableNum(row.get("chat_daily_limit")), ocr=nullableNum(row.get("ocr_daily_limit"));
-        return ApiResponse.success(new QuotaView(userId,!Boolean.FALSE.equals(row.get("enabled")),chat,ocr,
+        QuotaRow row=db.sql("SELECT enabled,chat_daily_limit,ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
+                .param(userId).query((rs,n)->new QuotaRow(rs.getBoolean("enabled"),
+                        rs.getObject("chat_daily_limit", Long.class),rs.getObject("ocr_daily_limit", Long.class)))
+                .optional().orElse(null);
+        Long chat=row==null?null:row.chatLimit(), ocr=row==null?null:row.ocrLimit();
+        return ApiResponse.success(new QuotaView(userId,row==null||row.enabled(),chat,ocr,
                 chat==null?properties.getDailyChatLimit():chat,ocr==null?properties.getDailyOcrLimit():ocr));
     }
 
+    private record QuotaRow(boolean enabled, Long chatLimit, Long ocrLimit) {}
     private static long num(Map<String, Object> row, String key) { Object value = row.get(key); return value instanceof Number n ? n.longValue() : 0; }
     private static Long nullableNum(Object value) { return value instanceof Number n ? n.longValue() : null; }
 }

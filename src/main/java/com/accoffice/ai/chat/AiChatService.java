@@ -45,8 +45,8 @@ public class AiChatService {
     public record Send(@jakarta.validation.constraints.NotNull UUID conversationId, @jakarta.validation.constraints.NotNull UUID requestId,
                        @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max=4000) String content, boolean useKnowledge) {}
     public record Rename(@jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max=200) String title) {}
-    private record History(long seq, String role, String content) {}
-    private record ConversationContext(String summary, long summaryUptoSeq, List<History> messages) {}
+    private record History(UUID id, long seq, String role, String content, boolean knowledgeDependent, boolean invalidated) {}
+    private record ConversationContext(String summary, long summaryUptoSeq, List<History> messages, List<UUID> summaryDependencies) {}
 
     public AiChatService(JdbcClient db, AiGatewayClient gateway, AiKnowledgeService knowledge,
                          AiUsageService usage, AiProperties properties, ObjectMapper mapper) {
@@ -145,6 +145,8 @@ public class AiChatService {
             ConversationContext prior = conversationContext(input.conversationId(), userMessageId);
             String summary = prior.summary();
             List<History> history = prior.messages();
+            var inheritedDependencies = new LinkedHashSet<UUID>(prior.summaryDependencies());
+            history.stream().filter(h -> h.knowledgeDependent() && !h.invalidated()).map(History::id).forEach(inheritedDependencies::add);
             int historyCharacters = history.stream().mapToInt(h -> h.content().length()).sum();
             if (historyCharacters > properties.getMaxContextCharacters() && history.size() > 8) {
                 int summarizeCount = history.size() - 8;
@@ -160,6 +162,13 @@ public class AiChatService {
                     long upto = old.get(old.size()-1).seq();
                     db.sql("UPDATE ai_conversations SET summary=?, summary_upto_seq=?, updated_at=now() WHERE id=? AND user_id=?")
                             .param(summary).param(upto).param(input.conversationId()).param(userId).update();
+                    db.sql("DELETE FROM ai_conversation_summary_dependencies WHERE conversation_id=?").param(input.conversationId()).update();
+                    for (History h : old) {
+                        if (h.knowledgeDependent() && !h.invalidated()) {
+                            db.sql("INSERT INTO ai_conversation_summary_dependencies(conversation_id,summary_upto_seq,dependency_message_id) VALUES (?,?,?) ON CONFLICT DO NOTHING")
+                                    .param(input.conversationId()).param(upto).param(h.id()).update();
+                        }
+                    }
                     history = history.subList(summarizeCount, history.size());
                 } catch (Exception ignored) { /* Keep recent history and answer even when optional compaction is unavailable. */ }
             }
@@ -192,7 +201,7 @@ public class AiChatService {
                 emitter.complete();
                 return;
             }
-            if(!refs.isEmpty()) saveSources(assistantId,refs);
+            if(!refs.isEmpty() || !inheritedDependencies.isEmpty()) saveSources(assistantId,refs,inheritedDependencies);
             String status=stopped.get()?"STOPPED":"COMPLETED";
             db.sql("UPDATE ai_messages SET content=?,status=?,prompt_tokens=?,completion_tokens=?,completed_at=now() WHERE id=?")
                     .param(answer.toString()).param(status).param(promptTokens).param(completionTokens).param(assistantId).update();
@@ -217,11 +226,11 @@ public class AiChatService {
 
     private ConversationContext conversationContext(UUID conversationId, UUID currentUserMessageId) {
         var state = db.sql("SELECT CASE WHEN EXISTS (SELECT 1 FROM ai_messages x WHERE x.conversation_id=ai_conversations.id AND x.knowledge_invalidated=TRUE AND x.seq<=ai_conversations.summary_upto_seq) THEN '' ELSE summary END AS summary, summary_upto_seq FROM ai_conversations WHERE id=?")
-                .param(conversationId).query((r,n)->new ConversationContext(r.getString("summary"),r.getLong("summary_upto_seq"),List.of())).single();
+                .param(conversationId).query((r,n)->new ConversationContext(r.getString("summary"),r.getLong("summary_upto_seq"),List.of(), summaryDependencies(conversationId))).single();
         // Redact ASSISTANT messages whose RAG sources have since been revoked or changed.
         // This prevents leaked content from reaching the Gateway even when useKnowledge=false.
         var history = db.sql("""
-                SELECT m.seq, m.role,
+                SELECT m.id, m.seq, m.role, m.knowledge_dependent, m.knowledge_invalidated,
                   CASE WHEN m.role='ASSISTANT' AND (m.knowledge_dependent=TRUE OR m.rag_enabled=TRUE) AND (m.knowledge_invalidated=TRUE OR
                        EXISTS (
                            SELECT 1 FROM ai_message_sources ms
@@ -239,8 +248,8 @@ public class AiChatService {
                 ORDER BY m.seq
                 """)
                 .param(conversationId).param(state.summaryUptoSeq()).param(currentUserMessageId)
-                .query((r,n)->new History(r.getLong("seq"),r.getString("role"),r.getString("content"))).list();
-        return new ConversationContext(state.summary(),state.summaryUptoSeq(),history);
+                .query((r,n)->new History(r.getObject("id",UUID.class),r.getLong("seq"),r.getString("role"),r.getString("content"),r.getBoolean("knowledge_dependent"),r.getBoolean("knowledge_invalidated"))).list();
+        return new ConversationContext(state.summary(),state.summaryUptoSeq(),history,state.summaryDependencies());
     }
 
     private String context(List<AiKnowledgeService.SearchResult> refs) {
@@ -249,8 +258,16 @@ public class AiChatService {
         for(int i=0;i<refs.size();i++)out.append("[").append(i+1).append("] ").append(refs.get(i).title()).append(" / ").append(refs.get(i).heading()).append("\n").append(refs.get(i).excerpt()).append("\n");
         return out.toString();
     }
-    private void saveSources(UUID messageId,List<AiKnowledgeService.SearchResult> refs) {
+    private void saveSources(UUID messageId,List<AiKnowledgeService.SearchResult> refs, Set<UUID> dependencies) {
         db.sql("UPDATE ai_messages SET knowledge_dependent=TRUE WHERE id=?").param(messageId).update();
+        for (UUID dependency : dependencies) {
+            if (!dependency.equals(messageId)) {
+                db.sql("INSERT INTO ai_message_dependencies(assistant_message_id,dependency_message_id) VALUES (?,?) ON CONFLICT DO NOTHING")
+                        .param(messageId).param(dependency).update();
+            }
+        }
+        db.sql("UPDATE ai_messages SET knowledge_invalidated=EXISTS (SELECT 1 FROM ai_messages d JOIN ai_message_dependencies md ON md.dependency_message_id=d.id WHERE md.assistant_message_id=? AND d.knowledge_invalidated=TRUE), knowledge_invalidated_at=CASE WHEN EXISTS (SELECT 1 FROM ai_messages d JOIN ai_message_dependencies md ON md.dependency_message_id=d.id WHERE md.assistant_message_id=? AND d.knowledge_invalidated=TRUE) THEN COALESCE(knowledge_invalidated_at,now()) ELSE knowledge_invalidated_at END WHERE id=?")
+                .param(messageId).param(messageId).param(messageId).update();
         for(int i=0;i<refs.size();i++) { var r=refs.get(i);
             db.sql("INSERT INTO ai_message_sources(assistant_message_id,citation_no,source_type,source_ref,source_title,heading_path,excerpt,knowledge_source_id,source_version,chunk_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
                     .param(messageId).param(i+1).param(r.sourceType()).param(r.sourceRef()).param(r.title()).param(r.heading()==null?"":r.heading()).param(r.excerpt()).param(r.sourceId()==0?null:r.sourceId()).param(r.version()).param(r.chunkId()==0?null:r.chunkId()).update();
@@ -269,7 +286,11 @@ public class AiChatService {
     private int sourceCount(UUID messageId) {
         return db.sql("SELECT count(*) FROM ai_message_sources WHERE assistant_message_id=?").param(messageId).query(Integer.class).single();
     }
-    private boolean safeSend(SseEmitter emitter, Object event) {
+    private List<UUID> summaryDependencies(UUID conversationId) {
+        return db.sql("SELECT dependency_message_id FROM ai_conversation_summary_dependencies WHERE conversation_id=? ORDER BY dependency_message_id")
+                .param(conversationId).query((r,n)->r.getObject("dependency_message_id",UUID.class)).list();
+    }
+    private boolean safeSend(SseEmitter emitter, SseEmitter.SseEventBuilder event) {
         try { emitter.send(event); return true; } catch (IllegalStateException | java.io.IOException ignored) { return false; }
     }
     private void requireConversation(long userId,UUID id) { if(db.sql("SELECT EXISTS(SELECT 1 FROM ai_conversations WHERE id=? AND user_id=? AND deleted_at IS NULL)").param(id).param(userId).query(Boolean.class).single()==false)throw new BusinessException(ErrorCode.NOT_FOUND,"Không tìm thấy cuộc trò chuyện."); }

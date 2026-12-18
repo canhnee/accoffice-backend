@@ -27,9 +27,9 @@ import static org.junit.jupiter.api.Assertions.*;
 @SpringBootTest(properties = {
         "spring.datasource.url=${TEST_DB_URL}",
         "BOOTSTRAP_ADMIN_PASSWORD=",
-        // V13 requires pgvector; V15 adds immutable RAG provenance columns. Set
+        // V13 requires pgvector; V15/V16 add immutable and transitive RAG provenance. Set
         // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:15}"
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:16}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -269,5 +269,17 @@ class AiCoreIntegrationTest {
         var errorDispatch = new MockHttpServletRequest();
         errorDispatch.setDispatcherType(jakarta.servlet.DispatcherType.ERROR);
         assertTrue((Boolean) method.invoke(filter, errorDispatch), "Filter must skip ERROR dispatch");
+    }
+
+    @Test void transitiveMessageInvalidationHidesDerivedAnswers() {
+        var conv = chat.create(userA);
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID();
+        db.sql("INSERT INTO ai_messages(id,conversation_id,role,content,status,rag_enabled,knowledge_dependent) VALUES (?,?,'ASSISTANT','PRIMARY_X7','COMPLETED',TRUE,TRUE),(?,?,'ASSISTANT','DERIVED_X7','COMPLETED',FALSE,TRUE),(?,?,'ASSISTANT','THIRD_X7','COMPLETED',FALSE,TRUE)")
+                .param(a).param(conv.id()).param(b).param(conv.id()).param(c).param(conv.id()).update();
+        db.sql("INSERT INTO ai_message_dependencies(assistant_message_id,dependency_message_id) VALUES (?,?),(?,?)")
+                .param(b).param(a).param(c).param(b).update();
+        db.sql("UPDATE ai_messages SET knowledge_invalidated=TRUE, knowledge_invalidated_at=now() WHERE id=?").param(a).update();
+        assertTrue(db.sql("SELECT knowledge_invalidated FROM ai_messages WHERE id=?").param(b).query(Boolean.class).single());
+        assertTrue(db.sql("SELECT knowledge_invalidated FROM ai_messages WHERE id=?").param(c).query(Boolean.class).single());
     }
 }

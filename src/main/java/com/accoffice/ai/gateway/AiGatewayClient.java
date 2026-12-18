@@ -137,7 +137,10 @@ public class AiGatewayClient {
     public List<Double> embed(String text) {
         ensureConfigured();
         if (properties.getEmbeddingModel().isBlank()) throw new AiGatewayException(AiGatewayException.Kind.MODEL_UNAVAILABLE, 0, "Chưa cấu hình model embedding.");
-        JsonNode root = postWithFallback("/embeddings", Map.of("model", properties.getEmbeddingModel(), "input", text), List.of(properties.getEmbeddingModel()));
+        Map<String,Object> payload = Map.of("model", properties.getEmbeddingModel(), "input", text);
+        JsonNode root = properties.getEmbeddingEndpoint().isBlank()
+                ? postWithFallback("/embeddings", payload, List.of(properties.getEmbeddingModel()))
+                : postEndpoint(properties.getEmbeddingEndpoint(), payload);
         JsonNode vector = root.at("/data/0/embedding");
         if (!vector.isArray() || vector.isEmpty()) throw new AiGatewayException(AiGatewayException.Kind.INVALID_RESPONSE, 502, "Cổng AI không trả vector embedding hợp lệ.");
         var values = new ArrayList<Double>(vector.size());
@@ -238,13 +241,46 @@ public class AiGatewayClient {
     }
 
     private HttpRequest request(String path, Object payload) throws IOException {
+        return request(URI.create(baseV1Url(properties.getBaseUrl()) + path), payload, path.equals("/chat/completions"));
+    }
+
+    private HttpRequest request(URI uri, Object payload) throws IOException {
+        return request(uri,payload,false);
+    }
+
+    private HttpRequest request(URI uri, Object payload, boolean streaming) throws IOException {
         String body = mapper.writeValueAsString(payload);
-        return HttpRequest.newBuilder(URI.create(baseV1Url(properties.getBaseUrl()) + path))
+        if (!("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme())) || uri.getHost() == null)
+            throw new AiGatewayException(AiGatewayException.Kind.INVALID_RESPONSE, 0, "Embedding endpoint cần là URL HTTP(S) hợp lệ.");
+        return HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(properties.getRequestTimeoutSeconds()))
                 .header("Authorization", "Bearer " + properties.getApiKey())
                 .header("Content-Type", "application/json")
-                .header("Accept", path.equals("/chat/completions") ? "text/event-stream, application/json" : "application/json")
+                .header("Accept", streaming ? "text/event-stream, application/json" : "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)).build();
+    }
+
+    private JsonNode postEndpoint(String endpoint, Object payload) {
+        URI uri;
+        try { uri = URI.create(endpoint); }
+        catch (IllegalArgumentException ex) { throw new AiGatewayException(AiGatewayException.Kind.INVALID_RESPONSE, 0, "Embedding endpoint không hợp lệ."); }
+        AiGatewayException last = null;
+        for (int attempt=0; attempt<=properties.getMaxRetries(); attempt++) {
+            try {
+                HttpResponse<String> response = client.send(request(uri,payload),HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode()>=200&&response.statusCode()<300) return mapper.readTree(response.body());
+                AiGatewayException failure=classify(response.statusCode(),response.body());
+                if(failure.getKind()==AiGatewayException.Kind.RATE_LIMIT&&attempt<properties.getMaxRetries()){
+                    pause(response.headers().firstValue("Retry-After").orElse(""),attempt);last=failure;continue;
+                }
+                throw failure;
+            } catch(java.net.http.HttpTimeoutException ex){throw new AiGatewayException(AiGatewayException.Kind.TIMEOUT,"Embedding Gateway hết thời gian phản hồi.",ex);}
+            catch(ConnectException ex){if(attempt<properties.getMaxRetries()){pause("",attempt);continue;}throw providerUnavailable(ex);}
+            catch(IOException ex){throw providerUnavailable(ex);}
+            catch(InterruptedException ex){Thread.currentThread().interrupt();throw new AiGatewayException(AiGatewayException.Kind.PROVIDER,"Yêu cầu embedding bị gián đoạn.",ex);}
+        }
+        if(last!=null)throw last;
+        throw new AiGatewayException(AiGatewayException.Kind.PROVIDER,503,"Không gọi được embedding endpoint.");
     }
 
     private AiGatewayException classify(int status, String body) {

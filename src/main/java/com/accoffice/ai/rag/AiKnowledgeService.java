@@ -214,6 +214,24 @@ public class AiKnowledgeService {
                 .query(Boolean.class).single();
     }
 
+    public boolean isCurrent(SearchResult result) {
+        try {
+            long id = Long.parseLong(result.sourceRef());
+            if ("ARTICLE".equals(result.sourceType())) {
+                Article article = articles.findById(id).orElse(null);
+                if (article == null || !result.version().equals(fingerprint(article))) return false;
+                return db.sql("SELECT EXISTS(SELECT 1 FROM ai_knowledge_sources s JOIN ai_document_chunks c ON c.knowledge_source_id=s.id WHERE s.source_type='ARTICLE' AND s.source_ref=? AND s.enabled=TRUE AND s.status='READY' AND s.active_version=? AND c.id=? AND c.source_version=s.active_version)")
+                        .param(id).param(result.version()).param(result.chunkId()).query(Boolean.class).single();
+            }
+            if ("BHXH".equals(result.sourceType())) {
+                var row = db.sql("SELECT ma_tinh,ten_tinh,ma_xa,ten_xa,ma_cq,ten_cq FROM bhxh WHERE id=?")
+                        .param(id).query((rs,n)->new BhxhRow(id,rs.getString("ma_tinh"),rs.getString("ten_tinh"),rs.getString("ma_xa"),rs.getString("ten_xa"),rs.getString("ma_cq"),rs.getString("ten_cq"))).optional();
+                return row.isPresent() && result.version().equals(fingerprint(row.get().toString()));
+            }
+        } catch (RuntimeException ignored) { return false; }
+        return false;
+    }
+
     public SearchResult openSource(long userId, UUID messageId, int citation) {
         return db.sql("""
                 SELECT m.conversation_id, cv.user_id, ms.source_type, ms.source_ref, ms.source_title, ms.heading_path,
@@ -246,6 +264,7 @@ public class AiKnowledgeService {
 
     @Scheduled(fixedDelayString = "${app.ai.index-poll-ms:5000}")
     public void processNextJob() {
+        db.sql("DELETE FROM ai_knowledge_sources s WHERE s.source_type='ARTICLE' AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=s.source_ref)").update();
         Job job = claimJob();
         if (job == null) return;
         try { process(job); }

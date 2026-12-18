@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -47,5 +48,23 @@ class AiGatewayClientTest {
         assertEquals("ok", result.text());
         assertEquals("backup", result.model());
         assertEquals(2, count.get());
+    }
+
+    @Test void usesConfiguredEmbeddingEndpointWithSharedBearerKey() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicReference<String> path = new AtomicReference<>();
+        server.createContext("/custom/embed", exchange -> {
+            path.set(exchange.getRequestURI().getPath());
+            assertEquals("Bearer mock-secret", exchange.getRequestHeaders().getFirst("Authorization"));
+            byte[] body = "{\"data\":[{\"embedding\":[0.25,-0.5]}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length); exchange.getResponseBody().write(body); exchange.close();
+        });
+        server.start();
+        AiProperties properties = new AiProperties(); properties.setBaseUrl("http://127.0.0.1:1");
+        properties.setApiKey("mock-secret"); properties.setEmbeddingModel("embed-model");
+        properties.setEmbeddingEndpoint("http://127.0.0.1:" + server.getAddress().getPort() + "/custom/embed");
+        var vector = new AiGatewayClient(properties,new ObjectMapper()).embed("synthetic text");
+        assertEquals("/custom/embed",path.get()); assertEquals(List.of(0.25,-0.5),vector);
     }
 }

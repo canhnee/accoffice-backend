@@ -28,6 +28,7 @@ spring:
   servlet:
     multipart:
       max-file-size: ${AI_MAX_UPLOAD_SIZE_MB:20}MB
+      max-request-size: ${AI_MAX_REQUEST_SIZE_MB:22}MB
       max-request-size: ${AI_MAX_UPLOAD_SIZE_MB:20}MB
 
 app:
@@ -50,6 +51,7 @@ app:
     ocr-model: ${AI_OCR_MODEL:}
     chat-model: ${AI_CHAT_MODEL:}
     embedding-model: ${AI_EMBEDDING_MODEL:}
+    embedding-endpoint: ${AI_EMBEDDING_ENDPOINT:}
     ocr-fallback-models: ${AI_OCR_FALLBACK_MODELS:}
     chat-fallback-models: ${AI_CHAT_FALLBACK_MODELS:}
     ocr-enabled: ${AI_OCR_ENABLED:true}

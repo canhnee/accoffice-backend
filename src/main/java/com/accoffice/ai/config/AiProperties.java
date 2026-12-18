@@ -15,6 +15,7 @@ public class AiProperties {
     private String ocrModel = "";
     private String chatModel = "";
     private String embeddingModel = "";
+    private String embeddingEndpoint = "";
     private String ocrFallbackModels = "";
     private String chatFallbackModels = "";
     private boolean ocrEnabled = true;
@@ -39,6 +40,8 @@ public class AiProperties {
     public void setChatModel(String value) { chatModel = clean(value); }
     public String getEmbeddingModel() { return embeddingModel; }
     public void setEmbeddingModel(String value) { embeddingModel = clean(value); }
+    public String getEmbeddingEndpoint() { return embeddingEndpoint; }
+    public void setEmbeddingEndpoint(String value) { embeddingEndpoint = clean(value); }
     public String getOcrFallbackModels() { return ocrFallbackModels; }
     public void setOcrFallbackModels(String value) { ocrFallbackModels = clean(value); }
     public String getChatFallbackModels() { return chatFallbackModels; }

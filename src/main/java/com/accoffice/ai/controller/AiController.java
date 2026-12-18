@@ -18,7 +18,6 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 import java.util.UUID;
-import jakarta.validation.Valid;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
@@ -35,7 +34,7 @@ public class AiController {
         this.ocr=ocr; this.usage=usage; this.knowledge=knowledge; this.gateway=gateway; this.chat=chat;
     }
 
-    public record OcrRequest(@NotBlank String documentType, boolean consent, @NotBlank String requestId) {}
+    public record OcrRequest(@NotBlank String documentType, boolean consent, @jakarta.validation.constraints.NotNull UUID requestId) {}
     public record OcrResponse(String documentType, java.util.Map<String, String> fields, String model) {}
 
     @GetMapping("/conversations")
@@ -70,7 +69,7 @@ public class AiController {
     @PostMapping(value = "/ocr", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ApiResponse<OcrResponse> ocr(@RequestPart("files") List<MultipartFile> files,
             @Valid @RequestPart("request") OcrRequest request, @AuthenticationPrincipal UserPrincipal actor) throws java.io.IOException {
-        var result = ocr.extract(files, request.documentType(), request.consent(), actor.id(), UUID.fromString(request.requestId()));
+        var result = ocr.extract(files, request.documentType(), request.consent(), actor.id(), request.requestId());
         return ApiResponse.success(new OcrResponse(result.documentType(), result.fields(), result.model()));
     }
 

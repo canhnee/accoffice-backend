@@ -118,8 +118,8 @@ public class AiOcrService {
         if (reservation.duplicate()) throw new BusinessException(ErrorCode.CONFLICT, "Yêu cầu OCR này đã được tiếp nhận. Tạo lượt mới nếu bạn muốn phân tích lại.");
         try {
             var result = gateway.completeContent(properties.ocrModels(), content, 3000);
-            usage.finish(userId, requestId, "SUCCEEDED", result.model(), result.promptTokens(), result.completionTokens(), null);
             Map<String, String> fields = parse(result.text());
+            usage.finish(userId, requestId, "SUCCEEDED", result.model(), result.promptTokens(), result.completionTokens(), null);
             return new OcrResult(documentType, fields, result.model(), result.promptTokens(), result.completionTokens());
         } catch (RuntimeException ex) {
             usage.finish(userId, requestId, "FAILED", null, 0, 0, errorCode(ex));

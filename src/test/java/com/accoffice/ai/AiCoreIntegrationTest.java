@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.*;
         "BOOTSTRAP_ADMIN_PASSWORD=",
         // V13 requires pgvector; V15/V16 add immutable and transitive RAG provenance. Set
         // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:16}"
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:17}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -238,6 +238,9 @@ class AiCoreIntegrationTest {
                 .param(assistantMsgId).query(Integer.class).single();
         assertEquals(1, sourceCount, "Source row must be preserved after chunk deletion (SET NULL, not CASCADE)");
 
+        db.sql("DELETE FROM ai_knowledge_sources WHERE id=?").param(sourceId).update();
+        assertTrue(db.sql("SELECT knowledge_source_id IS NULL FROM ai_message_sources WHERE assistant_message_id=?")
+                .param(assistantMsgId).query(Boolean.class).single());
         // chunk_id must be NULL now
         Long chunkIdAfter = db.sql("SELECT chunk_id FROM ai_message_sources WHERE assistant_message_id=?")
                 .param(assistantMsgId).query(Long.class).optional().orElse(null);

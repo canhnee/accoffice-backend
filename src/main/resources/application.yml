@@ -42,3 +42,8 @@ app:
     bucket: ${MINIO_BUCKET:accoffice-files}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+  tax:
+    personal-lookup-url: ${PERSONAL_TAX_LOOKUP_URL:}
+  ocr:
+    gemini-api-key: ${GEMINI_API_KEY:}
+    gemini-model: ${GEMINI_OCR_MODEL:gemini-2.5-flash}

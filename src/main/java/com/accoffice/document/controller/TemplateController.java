@@ -3,6 +3,7 @@ package com.accoffice.document.controller;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.document.model.Template;
 import com.accoffice.document.repository.TemplateRepository;
+import com.accoffice.document.service.DkkdOcrService;
 import com.accoffice.common.event.ActivityEvent;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
@@ -35,6 +36,7 @@ public class TemplateController {
     private final ObjectMapper mapper;
     private final ApplicationEventPublisher events;
     private final JdbcClient db;
+    private final DkkdOcrService dkkdOcr;
 
     public record Field(@Min(0) int id, @NotBlank @Size(max=160) String label,
                         @NotNull @Pattern(regexp="[a-z][a-z0-9_]{0,63}") String key,
@@ -94,6 +96,11 @@ public class TemplateController {
         }
         events.publishEvent(new ActivityEvent(actor.id(), "Công bố mẫu Word", "DOC #" + template.getId(), request.getRemoteAddr()));
         return ApiResponse.success(template);
+    }
+
+    @PostMapping("/ocr-dkkd")
+    public ApiResponse<DkkdOcrService.DkkdData> ocrDkkd(@RequestPart("files") List<MultipartFile> files) throws IOException {
+        return ApiResponse.success(dkkdOcr.extract(files));
     }
 
     private static BusinessException invalid() {

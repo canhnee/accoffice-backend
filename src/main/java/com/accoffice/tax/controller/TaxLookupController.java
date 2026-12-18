@@ -1,9 +1,15 @@
 package com.accoffice.tax.controller;
 
 import com.accoffice.common.response.ApiResponse;
+import com.accoffice.common.security.UserPrincipal;
 import com.accoffice.tax.BusinessLookup;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -18,6 +24,15 @@ public class TaxLookupController {
     public record Price(String label, long price) {}
     public record Province(String code, String name, int count) {}
     public record Commune(String code, String name, String agency, String office) {}
+    public record BatchMstRequest(
+            String kind,
+            @NotEmpty @Size(max = 100) List<@NotBlank String> taxCodes
+    ) {}
+    public record PersonalMstRequest(
+            @NotBlank String taxCode,
+            String fullName,
+            String address
+    ) {}
 
     @GetMapping("/packages")
     public ApiResponse<List<Price>> packages() {
@@ -29,8 +44,36 @@ public class TaxLookupController {
     }
 
     @GetMapping("/mst/{mst}")
-    public ApiResponse<BusinessLookup.Result> lookupMst(@PathVariable String mst) {
-        return ApiResponse.success(businesses.lookup(mst));
+    public ApiResponse<BusinessLookup.Result> lookupMst(
+            @PathVariable String mst,
+            @AuthenticationPrincipal UserPrincipal actor
+    ) {
+        return ApiResponse.success(businesses.lookup(mst, actor != null ? actor.id() : null));
+    }
+
+    @PostMapping("/mst/batch")
+    public ApiResponse<BusinessLookup.BatchResult> lookupMstBatch(
+            @Valid @RequestBody BatchMstRequest request,
+            @AuthenticationPrincipal UserPrincipal actor
+    ) {
+        return ApiResponse.success(businesses.lookupBatch(
+                request.kind(),
+                request.taxCodes(),
+                actor != null ? actor.id() : null
+        ));
+    }
+
+    @PostMapping("/mst/personal")
+    public ApiResponse<BusinessLookup.PersonalLookupResult> lookupPersonalMst(
+            @Valid @RequestBody PersonalMstRequest request,
+            @AuthenticationPrincipal UserPrincipal actor
+    ) {
+        return ApiResponse.success(businesses.lookupPersonal(
+                request.taxCode(),
+                request.fullName(),
+                request.address(),
+                actor != null ? actor.id() : null
+        ));
     }
 
     @GetMapping("/bhxh/provinces")

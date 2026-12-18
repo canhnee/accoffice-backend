@@ -56,12 +56,13 @@ public class AdminAiController {
             @RequestParam(required=false) LocalDate from, @RequestParam(required=false) LocalDate to) {
         if (from != null && to != null && (to.isBefore(from) || to.isAfter(from.plusDays(366))))
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Khoảng ngày thống kê không hợp lệ (tối đa 366 ngày).");
-        StringBuilder sql=new StringBuilder("SELECT user_id,action,status,model,COUNT(*) requests,COALESCE(SUM(prompt_tokens),0) prompt_tokens,COALESCE(SUM(completion_tokens),0) completion_tokens,(created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date usage_day FROM ai_usage_logs WHERE 1=1");
+        String dayExpr = "(created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date";
+        StringBuilder sql=new StringBuilder("SELECT user_id,action,status,model,COUNT(*) requests,COALESCE(SUM(prompt_tokens),0) prompt_tokens,COALESCE(SUM(completion_tokens),0) completion_tokens," + dayExpr + " usage_day FROM ai_usage_logs WHERE 1=1");
         var params=new ArrayList<Object>();
         if(userId!=null){sql.append(" AND user_id=?");params.add(userId);}
         if(from!=null){sql.append(" AND created_at>=?");params.add(from.atStartOfDay(ZoneId.of("Asia/Ho_Chi_Minh")).toOffsetDateTime());}
         if(to!=null){sql.append(" AND created_at<?");params.add(to.plusDays(1).atStartOfDay(ZoneId.of("Asia/Ho_Chi_Minh")).toOffsetDateTime());}
-        sql.append(" GROUP BY user_id,action,status,model,usage_day ORDER BY usage_day DESC,user_id LIMIT 500");
+        sql.append(" GROUP BY user_id,action,status,model,").append(dayExpr).append(" ORDER BY usage_day DESC,user_id LIMIT 500");
         var query=db.sql(sql.toString());for(Object parameter:params)query=query.param(parameter);
         return ApiResponse.success(query.query((r,n)->new UsageStat(r.getLong("user_id"),r.getString("action"),r.getString("status"),r.getString("model"),r.getLong("requests"),r.getLong("prompt_tokens"),r.getLong("completion_tokens"),r.getObject("usage_day",LocalDate.class))).list());
     }

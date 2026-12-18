@@ -5,6 +5,7 @@ import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
+import com.accoffice.ai.rag.AiKnowledgeService;
 import com.accoffice.library.model.Article;
 import com.accoffice.library.repository.ArticleRepository;
 import jakarta.servlet.http.HttpServletRequest;
@@ -30,6 +31,7 @@ public class ArticleController {
     private final ArticleRepository articles;
     private final ApplicationEventPublisher events;
     private final JdbcClient db;
+    private final AiKnowledgeService aiKnowledge;
 
     public record Input(@NotBlank @Size(max=200) String title, @NotBlank @Size(max=100000) String bodyMarkdown) {}
     public record Summary(Long id, String title, OffsetDateTime updatedAt) {}
@@ -90,6 +92,7 @@ public class ArticleController {
         article.setBodyMarkdown(input.bodyMarkdown());
         article.setUpdatedAt(OffsetDateTime.now());
         articles.save(article);
+        if (id != null) aiKnowledge.articleChanged(id);
         events.publishEvent(new ActivityEvent(actor.id(), id == null ? "Thêm hướng dẫn" : "Sửa hướng dẫn",
                 article.getTitle(), http.getRemoteAddr()));
         return ApiResponse.success(article);
@@ -101,6 +104,7 @@ public class ArticleController {
     public ApiResponse<Void> delete(@PathVariable Long id, @AuthenticationPrincipal UserPrincipal actor,
             HttpServletRequest http) {
         Article article = find(id);
+        aiKnowledge.articleDeleted(id);
         articles.delete(article);
         events.publishEvent(new ActivityEvent(actor.id(), "Xóa hướng dẫn", article.getTitle(), http.getRemoteAddr()));
         return ApiResponse.success(null);

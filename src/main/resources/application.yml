@@ -27,8 +27,8 @@ spring:
     locations: classpath:db/migration
   servlet:
     multipart:
-      max-file-size: 50MB
-      max-request-size: 55MB
+      max-file-size: ${AI_MAX_UPLOAD_SIZE_MB:20}MB
+      max-request-size: ${AI_MAX_UPLOAD_SIZE_MB:20}MB
 
 app:
   jwt:
@@ -44,6 +44,22 @@ app:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
   tax:
     personal-lookup-url: ${PERSONAL_TAX_LOOKUP_URL:}
-  ocr:
-    gemini-api-key: ${GEMINI_API_KEY:}
-    gemini-model: ${GEMINI_OCR_MODEL:gemini-2.5-flash}
+  ai:
+    base-url: ${AI_BASE_URL:}
+    api-key: ${AI_API_KEY:}
+    ocr-model: ${AI_OCR_MODEL:}
+    chat-model: ${AI_CHAT_MODEL:}
+    embedding-model: ${AI_EMBEDDING_MODEL:}
+    ocr-fallback-models: ${AI_OCR_FALLBACK_MODELS:}
+    chat-fallback-models: ${AI_CHAT_FALLBACK_MODELS:}
+    ocr-enabled: ${AI_OCR_ENABLED:true}
+    chat-enabled: ${AI_CHAT_ENABLED:true}
+    rag-enabled: ${AI_RAG_ENABLED:true}
+    request-timeout-seconds: ${AI_REQUEST_TIMEOUT_SECONDS:120}
+    max-retries: ${AI_MAX_RETRIES:2}
+    daily-chat-limit: ${AI_DAILY_CHAT_LIMIT:100}
+    daily-ocr-limit: ${AI_DAILY_OCR_LIMIT:25}
+    max-upload-size-mb: ${AI_MAX_UPLOAD_SIZE_MB:20}
+    max-pdf-pages: ${AI_MAX_PDF_PAGES:10}
+    max-chat-characters: ${AI_MAX_CHAT_CHARACTERS:4000}
+    max-context-characters: ${AI_MAX_CONTEXT_CHARACTERS:12000}

@@ -21,6 +21,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import java.util.UUID;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -99,8 +100,10 @@ public class TemplateController {
     }
 
     @PostMapping("/ocr-dkkd")
-    public ApiResponse<DkkdOcrService.DkkdData> ocrDkkd(@RequestPart("files") List<MultipartFile> files) throws IOException {
-        return ApiResponse.success(dkkdOcr.extract(files));
+    public ApiResponse<DkkdOcrService.DkkdData> ocrDkkd(@RequestPart("files") List<MultipartFile> files,
+            @RequestParam boolean consent, @RequestParam UUID requestId,
+            @AuthenticationPrincipal UserPrincipal actor) throws IOException {
+        return ApiResponse.success(dkkdOcr.extract(files, consent, actor.id(), requestId));
     }
 
     private static BusinessException invalid() {

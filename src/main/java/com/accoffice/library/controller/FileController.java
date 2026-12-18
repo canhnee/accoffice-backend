@@ -49,10 +49,12 @@ public class FileController {
             @RequestParam(required = false) Boolean internal,
             @RequestParam(required = false) String folder,
             @RequestParam(required = false) String q,
+            @RequestParam(required = false) String fileType,
+            @RequestParam(required = false) String sort,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size,
             @AuthenticationPrincipal UserPrincipal actor) {
-        return ApiResponse.success(files.search(section, internal, folder, q, page, size, actor));
+        return ApiResponse.success(files.search(section, internal, folder, q, fileType, sort, page, size, actor));
     }
 
     @GetMapping("/folders")

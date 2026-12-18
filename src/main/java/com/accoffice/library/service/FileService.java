@@ -105,6 +105,12 @@ public class FileService {
 
     public FilePageResponse search(String section, Boolean internal, String folder, String q,
                                    int page, int size, UserPrincipal actor) {
+        return search(section, internal, folder, q, null, null, page, size, actor);
+    }
+
+    public FilePageResponse search(String section, Boolean internal, String folder, String q,
+                                   String fileType, String sort,
+                                   int page, int size, UserPrincipal actor) {
         boolean isAdmin = "ADMIN".equals(actor.role());
         if (Boolean.TRUE.equals(internal) && !isAdmin) {
             return new FilePageResponse(List.of(), 0, 0, 0, 0);
@@ -155,6 +161,15 @@ public class FileService {
                 params.addAll(matchedBankCodes);
             }
         }
+        String normalizedType = fileType == null ? "" : fileType.strip().toLowerCase(Locale.ROOT);
+        switch (normalizedType) {
+            case "pdf" -> where.append(" AND LOWER(name) LIKE '%.pdf'");
+            case "doc" -> where.append(" AND (LOWER(name) LIKE '%.doc' OR LOWER(name) LIKE '%.docx' OR LOWER(name) LIKE '%.xls' OR LOWER(name) LIKE '%.xlsx' OR LOWER(name) LIKE '%.csv' OR LOWER(name) LIKE '%.odt')");
+            case "image" -> where.append(" AND (LOWER(name) LIKE '%.png' OR LOWER(name) LIKE '%.jpg' OR LOWER(name) LIKE '%.jpeg' OR LOWER(name) LIKE '%.webp' OR LOWER(name) LIKE '%.gif')");
+            case "archive" -> where.append(" AND (LOWER(name) LIKE '%.zip' OR LOWER(name) LIKE '%.rar' OR LOWER(name) LIKE '%.7z')");
+            case "other" -> where.append(" AND NOT (LOWER(name) LIKE '%.pdf' OR LOWER(name) LIKE '%.doc' OR LOWER(name) LIKE '%.docx' OR LOWER(name) LIKE '%.xls' OR LOWER(name) LIKE '%.xlsx' OR LOWER(name) LIKE '%.csv' OR LOWER(name) LIKE '%.odt' OR LOWER(name) LIKE '%.png' OR LOWER(name) LIKE '%.jpg' OR LOWER(name) LIKE '%.jpeg' OR LOWER(name) LIKE '%.webp' OR LOWER(name) LIKE '%.gif' OR LOWER(name) LIKE '%.zip' OR LOWER(name) LIKE '%.rar' OR LOWER(name) LIKE '%.7z')");
+            default -> {}
+        }
 
         var countSpec = db.sql("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files" + where);
         for (Object p : params) countSpec = countSpec.param(p);
@@ -185,9 +200,19 @@ public class FileService {
             branchCount = bSpec.query(Long.class).single();
         }
 
+        String orderBy = switch (sort == null ? "" : sort.strip().toLowerCase(Locale.ROOT)) {
+            case "newest" -> " ORDER BY created_at DESC, id DESC";
+            case "oldest" -> " ORDER BY created_at ASC, id ASC";
+            case "name_asc" -> " ORDER BY LOWER(name) ASC, id ASC";
+            case "name_desc" -> " ORDER BY LOWER(name) DESC, id DESC";
+            case "size_desc" -> " ORDER BY size DESC, id DESC";
+            case "size_asc" -> " ORDER BY size ASC, id ASC";
+            default -> " ORDER BY prefix_path ASC, name ASC, id ASC";
+        };
+
         var listSpec = db.sql("""
                 SELECT id, section, prefix_path, name, mime, size, is_internal, created_at
-                FROM files""" + where + " ORDER BY prefix_path ASC, name ASC, id ASC LIMIT ? OFFSET ?");
+                FROM files""" + where + orderBy + " LIMIT ? OFFSET ?");
         for (Object p : params) listSpec = listSpec.param(p);
         listSpec = listSpec.param(safeSize).param((long) safePage * safeSize);
 

@@ -18,6 +18,20 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         this.jwtTokenProvider = jwtTokenProvider;
     }
 
+    /**
+     * Skip JWT re-authentication for ASYNC and ERROR dispatches.
+     * SseEmitter callbacks arrive on a worker thread as ASYNC dispatches that carry no Authorization
+     * header. Without this guard Spring Security clears the SecurityContext and returns 403 when
+     * the response is being written, causing ChunkedEncodingError on the client side.
+     * Authentication was already established on the original REQUEST dispatch.
+     */
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        jakarta.servlet.DispatcherType type = request.getDispatcherType();
+        return type == jakarta.servlet.DispatcherType.ASYNC
+                || type == jakarta.servlet.DispatcherType.ERROR;
+    }
+
     @Override
     protected void doFilterInternal(
             HttpServletRequest request,

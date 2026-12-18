@@ -206,7 +206,26 @@ public class AiChatService {
     private ConversationContext conversationContext(UUID conversationId, UUID currentUserMessageId) {
         var state = db.sql("SELECT summary, summary_upto_seq FROM ai_conversations WHERE id=?")
                 .param(conversationId).query((r,n)->new ConversationContext(r.getString("summary"),r.getLong("summary_upto_seq"),List.of())).single();
-        var history = db.sql("SELECT seq,role,content FROM ai_messages WHERE conversation_id=? AND seq>? AND seq<(SELECT seq FROM ai_messages WHERE id=?) AND role IN ('USER','ASSISTANT') AND status IN ('COMPLETED','STOPPED') ORDER BY seq")
+        // Redact ASSISTANT messages whose RAG sources have since been revoked or changed.
+        // This prevents leaked content from reaching the Gateway even when useKnowledge=false.
+        var history = db.sql("""
+                SELECT m.seq, m.role,
+                  CASE WHEN m.role='ASSISTANT' AND m.rag_enabled=TRUE
+                       AND EXISTS (
+                           SELECT 1 FROM ai_message_sources ms
+                           LEFT JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id
+                           WHERE ms.assistant_message_id=m.id
+                             AND (s.id IS NULL OR s.enabled=FALSE OR s.status='REVOKED'
+                                  OR s.active_version IS NULL OR s.active_version != ms.source_version)
+                       )
+                  THEN '[Câu trả lời đã ẩn vì nguồn tham khảo đã bị thu hồi hoặc cập nhật.]'
+                  ELSE m.content
+                  END AS content
+                FROM ai_messages m
+                WHERE m.conversation_id=? AND m.seq>? AND m.seq<(SELECT seq FROM ai_messages WHERE id=?)
+                  AND m.role IN ('USER','ASSISTANT') AND m.status IN ('COMPLETED','STOPPED')
+                ORDER BY m.seq
+                """)
                 .param(conversationId).param(state.summaryUptoSeq()).param(currentUserMessageId)
                 .query((r,n)->new History(r.getLong("seq"),r.getString("role"),r.getString("content"))).list();
         return new ConversationContext(state.summary(),state.summaryUptoSeq(),history);

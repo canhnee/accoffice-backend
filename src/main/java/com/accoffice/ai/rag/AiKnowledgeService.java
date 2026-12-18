@@ -91,14 +91,30 @@ public class AiKnowledgeService {
     public SourceView selectArticle(long articleId, boolean enabled, long adminId) {
         Article article = articles.findById(articleId).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy bài hướng dẫn."));
         String version = fingerprint(article);
-        var existing = db.sql("SELECT id, active_version, status FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=? FOR UPDATE")
+        var existing = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=? FOR UPDATE")
                 .param(articleId).query((rs, n) -> new SourceState(rs.getLong("id"), rs.getString("active_version"), rs.getBoolean("enabled"))).optional();
         if (!enabled) {
             if (existing.isEmpty()) db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,enabled_by) VALUES ('ARTICLE',?,?,FALSE,'REVOKED',?)")
                     .param(articleId).param(article.getTitle()).param(adminId).update();
             else db.sql("UPDATE ai_knowledge_sources SET enabled=FALSE, active_version=NULL, status='REVOKED', updated_at=now(), enabled_by=? WHERE id=?")
                     .param(adminId).param(existing.get().id()).update();
-            if (existing.isPresent()) db.sql("DELETE FROM ai_document_chunks WHERE knowledge_source_id=?").param(existing.get().id()).update();
+            // Invalidate conversation summaries that reference revoked content so context does not leak it.
+            db.sql("""
+                UPDATE ai_conversations c SET summary='', summary_upto_seq=0, updated_at=now()
+                WHERE EXISTS (
+                    SELECT 1 FROM ai_messages m
+                    JOIN ai_message_sources ms ON ms.assistant_message_id=m.id
+                    JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id
+                    WHERE m.conversation_id=c.id AND s.source_type='ARTICLE' AND s.source_ref=?
+                      AND m.seq <= c.summary_upto_seq
+                )
+                """).param(articleId).update();
+            // Defense-in-depth with V14: detach citations from chunks before deleting them so the
+            // ai_message_sources rows survive even on a schema where the FK still cascades.
+            if (existing.isPresent()) {
+                db.sql("UPDATE ai_message_sources SET chunk_id=NULL WHERE knowledge_source_id=?").param(existing.get().id()).update();
+                db.sql("DELETE FROM ai_document_chunks WHERE knowledge_source_id=?").param(existing.get().id()).update();
+            }
             return source(articleId);
         }
         if (existing.isEmpty()) {
@@ -108,9 +124,12 @@ public class AiKnowledgeService {
             db.sql("UPDATE ai_knowledge_sources SET title=?, enabled=TRUE, status=CASE WHEN active_version=? THEN status ELSE 'PENDING' END, updated_at=now(), enabled_by=? WHERE id=?")
                     .param(article.getTitle()).param(version).param(adminId).param(existing.get().id()).update();
         }
-        var src = db.sql("SELECT id, active_version FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
+        var src = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
                 .param(articleId).query((rs, n) -> new SourceState(rs.getLong("id"), rs.getString("active_version"), rs.getBoolean("enabled"))).single();
-        if (!version.equals(src.activeVersion())) enqueue(src.id(), version);
+        // Any state change (new version, re-enable after REVOKED, first enable) must guarantee a PENDING job:
+        // revoke deletes all chunks, and a leftover READY job for the same version would never re-index them.
+        boolean wasEnabled = existing.map(SourceState::enabled).orElse(false);
+        if (!version.equals(src.activeVersion()) || !wasEnabled) enqueueForcePending(src.id(), version);
         return source(articleId);
     }
 
@@ -125,11 +144,25 @@ public class AiKnowledgeService {
         String version = fingerprint(article);
         db.sql("UPDATE ai_knowledge_sources SET title=?, active_version=NULL, status='PENDING', updated_at=now() WHERE id=?")
                 .param(article.getTitle()).param(source.get().id()).update();
-        enqueue(source.get().id(), version);
+        enqueueForcePending(source.get().id(), version);
     }
 
     @Transactional
     public void articleDeleted(long articleId) {
+        // Invalidate summaries that referenced this article before deleting chunks.
+        db.sql("""
+            UPDATE ai_conversations c SET summary='', summary_upto_seq=0, updated_at=now()
+            WHERE EXISTS (
+                SELECT 1 FROM ai_messages m
+                JOIN ai_message_sources ms ON ms.assistant_message_id=m.id
+                JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id
+                WHERE m.conversation_id=c.id AND s.source_type='ARTICLE' AND s.source_ref=?
+                  AND m.seq <= c.summary_upto_seq
+            )
+            """).param(articleId).update();
+        // Detach citations before chunk deletion (see revoke path note).
+        db.sql("UPDATE ai_message_sources ms SET chunk_id=NULL WHERE ms.knowledge_source_id IN (SELECT id FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?)")
+                .param(articleId).update();
         db.sql("DELETE FROM ai_document_chunks c USING ai_knowledge_sources s WHERE c.knowledge_source_id=s.id AND s.source_type='ARTICLE' AND s.source_ref=?")
                 .param(articleId).update();
         db.sql("UPDATE ai_knowledge_sources SET enabled=FALSE, active_version=NULL, status='REVOKED', updated_at=now(), last_error='SOURCE_DELETED' WHERE source_type='ARTICLE' AND source_ref=?")
@@ -158,8 +191,14 @@ public class AiKnowledgeService {
                 .filter(r -> r.score() > 0).sorted(Comparator.comparingDouble(Ranked::score).reversed()).limit(40).toList();
         List<Ranked> vector = List.of();
         String model = properties.getEmbeddingModel();
-        boolean hasVectors = !model.isBlank() && db.sql("SELECT EXISTS(SELECT 1 FROM ai_document_chunks WHERE embedding_model=? AND embedding_vector IS NOT NULL)")
-                .param(model).query(Boolean.class).single();
+        boolean hasVectors = false;
+        if (!model.isBlank()) {
+            try {
+                // Fails with a grammar error when the optional pgvector column is absent (V13 no-op install).
+                hasVectors = db.sql("SELECT EXISTS(SELECT 1 FROM ai_document_chunks WHERE embedding_model=? AND embedding_vector IS NOT NULL)")
+                        .param(model).query(Boolean.class).single();
+            } catch (Exception ignored) { /* keyword/full-text retrieval still works without pgvector. */ }
+        }
         if (hasVectors) {
             try {
                 List<Double> queryVector = gateway.embed(question);
@@ -333,16 +372,27 @@ public class AiKnowledgeService {
             Boolean enabled = db.sql("SELECT enabled FROM ai_knowledge_sources WHERE id=? FOR UPDATE")
                     .param(job.sourceId()).query(Boolean.class).optional().orElse(false);
             if (!enabled) throw new IllegalStateException("SOURCE_REVOKED");
+            // Detach citations referencing this version's chunks before replacing them (V14 defense-in-depth).
+            db.sql("UPDATE ai_message_sources SET chunk_id=NULL WHERE chunk_id IN (SELECT id FROM ai_document_chunks WHERE knowledge_source_id=? AND source_version=?)")
+                    .param(job.sourceId()).param(job.version()).update();
             db.sql("DELETE FROM ai_document_chunks WHERE knowledge_source_id=? AND source_version=?").param(job.sourceId()).param(job.version()).update();
+            // Keyword-only installs (no pgvector) must not reference embedding_vector in SQL at all.
+            String insertSql = keywordOnly ? """
+                    INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded,metadata,embedding_model,embedding)
+                    VALUES (?,?,?,?,?,?,?,CAST(? AS jsonb),?,CAST(? AS jsonb))
+                    """ : """
+                    INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded,metadata,embedding_model,embedding,embedding_vector)
+                    VALUES (?,?,?,?,?,?,?,CAST(? AS jsonb),?,CAST(? AS jsonb),CAST(? AS vector))
+                    """;
             for (int i = 0; i < chunks.size(); i++) {
                 Chunk chunk = chunks.get(i);
                 String vectorJson = keywordOnly ? null : vectors.get(i);
-                db.sql("""
-                    INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded,metadata,embedding_model,embedding,embedding_vector)
-                    VALUES (?,?,?,?,?,?,?,CAST(? AS jsonb),?,CAST(? AS jsonb),CAST(? AS vector))
-                    """).param(job.sourceId()).param(job.version()).param(chunk.index()).param(latest.getTitle()).param(chunk.heading())
+                var insert = db.sql(insertSql)
+                        .param(job.sourceId()).param(job.version()).param(chunk.index()).param(latest.getTitle()).param(chunk.heading())
                         .param(chunk.text()).param(fold(chunk.text() + " " + latest.getTitle())).param(metadata)
-                        .param(keywordOnly ? null : properties.getEmbeddingModel()).param(vectorJson).param(vectorJson).update();
+                        .param(keywordOnly ? null : properties.getEmbeddingModel()).param(vectorJson);
+                if (!keywordOnly) insert.param(vectorJson);
+                insert.update();
             }
             int activated = db.sql("UPDATE ai_knowledge_sources SET title=?, active_version=?, status='READY', chunk_count=?, last_error=?, updated_at=now() WHERE id=? AND enabled=TRUE")
                     .param(latest.getTitle()).param(job.version()).param(chunks.size()).param(keywordOnly ? "KEYWORD_FALLBACK" : null).param(job.sourceId()).update();
@@ -351,10 +401,13 @@ public class AiKnowledgeService {
         });
     }
 
-    private void enqueue(long sourceId, String version) {
-        db.sql("INSERT INTO ai_index_jobs(knowledge_source_id,source_version,status) VALUES (?,?,'PENDING') ON CONFLICT(knowledge_source_id,source_version) DO UPDATE SET status=CASE WHEN ai_index_jobs.status='READY' THEN 'READY' ELSE 'PENDING' END, attempts=CASE WHEN ai_index_jobs.status='READY' THEN ai_index_jobs.attempts ELSE 0 END, updated_at=now()")
+    private void enqueueForcePending(long sourceId, String version) {
+        // Always sets PENDING — used whenever source state changed: re-enable after REVOKED (chunks deleted),
+        // version change, or first enable. A leftover READY job must never suppress re-indexing.
+        db.sql("INSERT INTO ai_index_jobs(knowledge_source_id,source_version,status) VALUES (?,?,'PENDING') ON CONFLICT(knowledge_source_id,source_version) DO UPDATE SET status='PENDING', attempts=0, error_code=NULL, updated_at=now()")
                 .param(sourceId).param(version).update();
     }
+
 
     private SourceView source(long articleId) {
         return db.sql("SELECT id, source_ref AS article_id, title, enabled, status, active_version, chunk_count, updated_at, last_error FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
@@ -416,7 +469,9 @@ public class AiKnowledgeService {
                 .replace('đ','d').replace('Đ','d').toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+", " ").strip();
     }
     public static String fingerprint(Article article) {
-        return fingerprint(article.getTitle() + "\u0000" + article.getBodyMarkdown() + "\u0000" + article.getUpdatedAt());
+        // Exclude updatedAt: DB-generated timestamps may differ in precision between enqueue and job execution,
+        // causing STALE_VERSION even when content is unchanged.
+        return fingerprint(article.getTitle() + "\u0000" + article.getBodyMarkdown());
     }
     private static String fingerprint(String input) {
         try {

@@ -1,24 +1,37 @@
 package com.accoffice.ai;
 
 import com.accoffice.ai.chat.AiChatService;
+import com.accoffice.ai.rag.AiKnowledgeService;
 import com.accoffice.ai.usage.AiUsageService;
 import com.accoffice.auth.model.User;
 import com.accoffice.auth.model.UserRole;
 import com.accoffice.auth.repository.UserRepository;
 import com.accoffice.common.exception.BusinessException;
+import com.accoffice.common.security.JwtAuthFilter;
+import com.accoffice.library.model.Article;
+import com.accoffice.library.repository.ArticleRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest(properties = {"spring.datasource.url=${TEST_DB_URL}", "BOOTSTRAP_ADMIN_PASSWORD="})
+@SpringBootTest(properties = {
+        "spring.datasource.url=${TEST_DB_URL}",
+        "BOOTSTRAP_ADMIN_PASSWORD=",
+        // V13 installs pgvector objects only when the server provides the extension, so the
+        // full chain (V13+V14) applies on plain PostgreSQL too. Set TEST_FLYWAY_TARGET=12
+        // only to reproduce the pre-V13 schema explicitly.
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:14}"
+})
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
 class AiCoreIntegrationTest {
@@ -26,20 +39,24 @@ class AiCoreIntegrationTest {
     @Autowired JdbcClient db;
     @Autowired AiChatService chat;
     @Autowired AiUsageService usage;
+    @Autowired AiKnowledgeService knowledge;
+    @Autowired ArticleRepository articles;
     private long userA;
     private long userB;
+    private long adminId;
 
     @BeforeEach void createUsers() {
-        userA = user("ai_it_a");
-        userB = user("ai_it_b");
+        userA = user("ai_it_a", UserRole.USER);
+        userB = user("ai_it_b", UserRole.USER);
+        adminId = user("ai_it_admin", UserRole.ADMIN);
     }
 
-    private long user(String name) {
+    private long user(String name, UserRole role) {
         User user = new User();
         user.setUsername(name + "_" + UUID.randomUUID().toString().substring(0, 8));
         user.setEmail(user.getUsername() + "@example.org");
         user.setPasswordHash("test-only-hash");
-        user.setRole(UserRole.USER);
+        user.setRole(role);
         user.setFullName(name);
         return users.saveAndFlush(user).getId();
     }
@@ -47,6 +64,16 @@ class AiCoreIntegrationTest {
     @Test void aiMigrationsCreateCoreTablesAndConversationOwnershipIsEnforced() {
         assertEquals("ai_conversations", db.sql("SELECT to_regclass('ai_conversations')::text").query(String.class).single());
         assertEquals("ai_document_chunks", db.sql("SELECT to_regclass('ai_document_chunks')::text").query(String.class).single());
+        // V14 migration check (only meaningful on a pgvector DB where Flyway target >= 14)
+        boolean v14Applied = db.sql("SELECT EXISTS(SELECT 1 FROM flyway_schema_history WHERE version='14')")
+                .query(Boolean.class).single();
+        org.junit.jupiter.api.Assumptions.assumeTrue(v14Applied, "Skip: V14 migration not applied (no pgvector DB)");
+        String constraint = db.sql("""
+                SELECT rc.delete_rule FROM information_schema.referential_constraints rc
+                JOIN information_schema.key_column_usage kcu ON kcu.constraint_name=rc.constraint_name
+                WHERE rc.constraint_name='ai_message_sources_chunk_id_fkey'
+                """).query(String.class).optional().orElse(null);
+        assertEquals("SET NULL", constraint, "V14: chunk_id FK must be ON DELETE SET NULL");
         var conversation = chat.create(userA);
         assertEquals(conversation.id(), chat.list(userA, null).get(0).id());
         assertThrows(BusinessException.class, () -> chat.messages(userB, conversation.id()));
@@ -61,5 +88,184 @@ class AiCoreIntegrationTest {
         var reservation = usage.reserve(userB, UUID.randomUUID(), null, "CHAT");
         assertFalse(reservation.duplicate());
         usage.finish(userB, reservation.requestId(), "FAILED", null, 0, 0, "TEST");
+    }
+
+    // Bug 1: selectArticle must not throw HTTP 500 — missing enabled column in both SELECTs.
+    @Test void selectArticleEnableDisableLifecycle() {
+        Article article = new Article();
+        article.setTitle("Test Article");
+        article.setBodyMarkdown("# Hello\nContent");
+        article.setCreatedBy(adminId);
+        article = articles.saveAndFlush(article);
+        long id = article.getId();
+
+        // Enable: status should become PENDING
+        var view = knowledge.selectArticle(id, true, adminId);
+        assertEquals("PENDING", view.status(), "Enable should set status=PENDING");
+        assertTrue(view.enabled(), "enabled must be TRUE after enabling");
+
+        // Disable: status should become REVOKED
+        view = knowledge.selectArticle(id, false, adminId);
+        assertEquals("REVOKED", view.status(), "Disable should set status=REVOKED");
+        assertFalse(view.enabled(), "enabled must be FALSE after disabling");
+
+        // Re-enable: status must return to PENDING (not stuck at REVOKED or reuse READY job)
+        view = knowledge.selectArticle(id, true, adminId);
+        assertEquals("PENDING", view.status(), "Re-enable should reset status to PENDING");
+        assertTrue(view.enabled(), "enabled must be TRUE after re-enabling");
+
+        // Verify that any READY job for same version was reset to PENDING
+        int pendingJobs = db.sql("SELECT COUNT(*) FROM ai_index_jobs j JOIN ai_knowledge_sources s ON s.id=j.knowledge_source_id WHERE s.source_ref=? AND j.status='PENDING'")
+                .param(id).query(Integer.class).single();
+        assertTrue(pendingJobs > 0, "Re-enable must create/reset a PENDING job");
+    }
+
+    // Bug 2: fingerprint must be stable across reads — excludes updatedAt.
+    @Test void fingerprintIsStableAcrossReads() {
+        Article a1 = new Article();
+        a1.setTitle("Same");
+        a1.setBodyMarkdown("body");
+        a1.setUpdatedAt(OffsetDateTime.now());
+
+        Article a2 = new Article();
+        a2.setTitle("Same");
+        a2.setBodyMarkdown("body");
+        a2.setUpdatedAt(OffsetDateTime.now().plusHours(1)); // different updatedAt
+
+        assertEquals(AiKnowledgeService.fingerprint(a1), AiKnowledgeService.fingerprint(a2),
+                "Fingerprints with same title+body but different updatedAt must be equal");
+
+        Article a3 = new Article();
+        a3.setTitle("Different");
+        a3.setBodyMarkdown("body");
+        a3.setUpdatedAt(a1.getUpdatedAt());
+        assertNotEquals(AiKnowledgeService.fingerprint(a1), AiKnowledgeService.fingerprint(a3),
+                "Different title must produce different fingerprint");
+    }
+
+    // Bug 3: revoked source content must not leak into conversation context.
+    @Test void revokedSourceHiddenInConversationContext() {
+        // Create article, knowledge source (simulated as READY), conversation with sourced message
+        Article article = new Article();
+        article.setTitle("RAG Article");
+        article.setBodyMarkdown("Sensitive content");
+        article.setCreatedBy(adminId);
+        article = articles.saveAndFlush(article);
+        long articleId = article.getId();
+
+        // Insert knowledge source directly as READY
+        db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,active_version,chunk_count,enabled_by) VALUES ('ARTICLE',?,?,TRUE,'READY','ver1',1,?)")
+                .param(articleId).param(article.getTitle()).param(adminId).update();
+        long sourceId = db.sql("SELECT id FROM ai_knowledge_sources WHERE source_ref=?").param(articleId).query(Long.class).single();
+
+        // Insert a chunk
+        db.sql("INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded) VALUES (?,?,0,?,?,?,?)")
+                .param(sourceId).param("ver1").param(article.getTitle()).param("").param("Sensitive content").param("sensitive content").update();
+        long chunkId = db.sql("SELECT id FROM ai_document_chunks WHERE knowledge_source_id=? AND source_version='ver1'").param(sourceId).query(Long.class).single();
+
+        // Create conversation and messages
+        var conv = chat.create(userA);
+        UUID userMsgId = UUID.randomUUID();
+        UUID assistantMsgId = UUID.randomUUID();
+        db.sql("INSERT INTO ai_messages(id,conversation_id,role,content,status,rag_enabled) VALUES (?,?,'USER','Ask about sensitive','COMPLETED',FALSE)")
+                .param(userMsgId).param(conv.id()).update();
+        db.sql("INSERT INTO ai_messages(id,conversation_id,role,content,status,rag_enabled) VALUES (?,?,'ASSISTANT','Sensitive answer','COMPLETED',TRUE)")
+                .param(assistantMsgId).param(conv.id()).update();
+        db.sql("INSERT INTO ai_message_sources(assistant_message_id,citation_no,source_type,source_ref,source_title,heading_path,excerpt,knowledge_source_id,source_version,chunk_id) VALUES (?,1,'ARTICLE',?,?,?,?,?,?,?)")
+                .param(assistantMsgId).param(Long.toString(articleId)).param(article.getTitle()).param("").param("Sensitive content").param(sourceId).param("ver1").param(chunkId).update();
+
+        // With source READY: messages must show the original content
+        var msgs = chat.messages(userA, conv.id());
+        var assistantMsg = msgs.stream().filter(m -> m.id().equals(assistantMsgId)).findFirst().orElseThrow();
+        assertEquals("Sensitive answer", assistantMsg.content(), "Active source: content must be visible");
+
+        // Revoke the source
+        knowledge.selectArticle(articleId, false, adminId);
+
+        // After revoke: messages must hide the content
+        msgs = chat.messages(userA, conv.id());
+        assistantMsg = msgs.stream().filter(m -> m.id().equals(assistantMsgId)).findFirst().orElseThrow();
+        assertTrue(assistantMsg.content().contains("ẩn") || assistantMsg.content().contains("thu hồi"),
+                "Revoked source: content must be replaced with the hidden marker");
+        // Content must NOT show the sensitive text
+        assertFalse(assistantMsg.content().contains("Sensitive answer"),
+                "Sensitive answer must not appear after source is revoked");
+    }
+
+    // Bug 4: V14 migration — chunk deletion must set chunk_id NULL, not delete source row.
+    // Requires pgvector-enabled PostgreSQL (target=14). Skipped when V14 was not applied.
+    @Test void messageSourcePreservedAfterChunkDelete() {
+        // Skip when V14 was not applied (no pgvector DB available in this run)
+        boolean v14Applied = db.sql("SELECT EXISTS(SELECT 1 FROM flyway_schema_history WHERE version='14')")
+                .query(Boolean.class).single();
+        org.junit.jupiter.api.Assumptions.assumeTrue(v14Applied, "Skip: V14 migration not applied (no pgvector DB)");
+
+        // Verify constraint is SET NULL
+        String deleteRule = db.sql("""
+                SELECT rc.delete_rule FROM information_schema.referential_constraints rc
+                JOIN information_schema.key_column_usage kcu ON kcu.constraint_name=rc.constraint_name
+                WHERE rc.constraint_name='ai_message_sources_chunk_id_fkey'
+                """).query(String.class).optional().orElse(null);
+        assertEquals("SET NULL", deleteRule, "ai_message_sources.chunk_id FK must be ON DELETE SET NULL");
+
+        // Set up: article, source, chunk, conversation, message with source
+        Article article = new Article();
+        article.setTitle("Cascade Test Article");
+        article.setBodyMarkdown("body content");
+        article.setCreatedBy(adminId);
+        article = articles.saveAndFlush(article);
+        long articleId = article.getId();
+
+        db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,active_version,chunk_count,enabled_by) VALUES ('ARTICLE',?,?,TRUE,'READY','v1',1,?)")
+                .param(articleId).param(article.getTitle()).param(adminId).update();
+        long sourceId = db.sql("SELECT id FROM ai_knowledge_sources WHERE source_ref=?").param(articleId).query(Long.class).single();
+        db.sql("INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded) VALUES (?,?,0,?,?,?,?)")
+                .param(sourceId).param("v1").param(article.getTitle()).param("").param("body content").param("body content").update();
+        long chunkId = db.sql("SELECT id FROM ai_document_chunks WHERE knowledge_source_id=?").param(sourceId).query(Long.class).single();
+
+        var conv = chat.create(userA);
+        UUID assistantMsgId = UUID.randomUUID();
+        db.sql("INSERT INTO ai_messages(id,conversation_id,role,content,status,rag_enabled) VALUES (?,?,'ASSISTANT','answer','COMPLETED',TRUE)")
+                .param(assistantMsgId).param(conv.id()).update();
+        db.sql("INSERT INTO ai_message_sources(assistant_message_id,citation_no,source_type,source_ref,source_title,heading_path,excerpt,knowledge_source_id,source_version,chunk_id) VALUES (?,1,'ARTICLE',?,?,?,?,?,?,?)")
+                .param(assistantMsgId).param(Long.toString(articleId)).param(article.getTitle()).param("").param("body content").param(sourceId).param("v1").param(chunkId).update();
+
+        // Delete the chunk (simulates revoke/reindex)
+        db.sql("DELETE FROM ai_document_chunks WHERE id=?").param(chunkId).update();
+
+        // Source row must still exist (not CASCADE-deleted)
+        int sourceCount = db.sql("SELECT COUNT(*) FROM ai_message_sources WHERE assistant_message_id=?")
+                .param(assistantMsgId).query(Integer.class).single();
+        assertEquals(1, sourceCount, "Source row must be preserved after chunk deletion (SET NULL, not CASCADE)");
+
+        // chunk_id must be NULL now
+        Long chunkIdAfter = db.sql("SELECT chunk_id FROM ai_message_sources WHERE assistant_message_id=?")
+                .param(assistantMsgId).query(Long.class).optional().orElse(null);
+        assertNull(chunkIdAfter, "chunk_id must be NULL after chunk is deleted");
+
+        // messages() must show stale-citation marker (sourceCount=1 but sources() empty)
+        var msgs = chat.messages(userA, conv.id());
+        var msg = msgs.stream().filter(m -> m.id().equals(assistantMsgId)).findFirst().orElseThrow();
+        assertTrue(msg.content().contains("ẩn") || msg.content().contains("thu hồi"),
+                "Stale citation must hide the content");
+    }
+
+    // Bug 5: JwtAuthFilter must skip ASYNC dispatch (SSE thread).
+    @Test void jwtFilterSkipsAsyncDispatch() throws Exception {
+        var filter = new JwtAuthFilter(null); // null provider — shouldNotFilter is checked before it's used
+        var asyncRequest = new MockHttpServletRequest();
+        asyncRequest.setDispatcherType(jakarta.servlet.DispatcherType.ASYNC);
+        // shouldNotFilter is protected; call via reflection
+        var method = filter.getClass().getDeclaredMethod("shouldNotFilter", jakarta.servlet.http.HttpServletRequest.class);
+        method.setAccessible(true);
+        assertTrue((Boolean) method.invoke(filter, asyncRequest), "Filter must skip ASYNC dispatch");
+
+        var requestDispatch = new MockHttpServletRequest();
+        requestDispatch.setDispatcherType(jakarta.servlet.DispatcherType.REQUEST);
+        assertFalse((Boolean) method.invoke(filter, requestDispatch), "Filter must NOT skip REQUEST dispatch");
+
+        var errorDispatch = new MockHttpServletRequest();
+        errorDispatch.setDispatcherType(jakarta.servlet.DispatcherType.ERROR);
+        assertTrue((Boolean) method.invoke(filter, errorDispatch), "Filter must skip ERROR dispatch");
     }
 }

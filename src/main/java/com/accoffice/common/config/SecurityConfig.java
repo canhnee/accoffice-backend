@@ -34,6 +34,10 @@ public class SecurityConfig {
                         .authenticationEntryPoint((req, res, ex) -> res.setStatus(401))
                         .accessDeniedHandler((req, res, ex) -> res.setStatus(403)))
                 .authorizeHttpRequests(auth -> auth
+                        .dispatcherTypeMatchers(
+                                jakarta.servlet.DispatcherType.ASYNC,
+                                jakarta.servlet.DispatcherType.ERROR
+                        ).permitAll()
                         .requestMatchers(
                                 "/api/auth/login",
                                 "/api/auth/refresh",

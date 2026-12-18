@@ -2,11 +2,14 @@ package com.accoffice.ai.rag;
 
 import com.accoffice.ai.config.AiProperties;
 import com.accoffice.ai.gateway.AiGatewayClient;
+import com.accoffice.common.storage.MinioStorageService;
 import com.accoffice.library.model.Article;
 import com.accoffice.library.repository.ArticleRepository;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -14,6 +17,8 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.Normalizer;
@@ -27,6 +32,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 @Service
 public class AiKnowledgeService {
@@ -38,66 +45,93 @@ public class AiKnowledgeService {
     private final AiProperties properties;
     private final ObjectMapper mapper;
     private final TransactionTemplate transactions;
+    private final MinioStorageService storage;
 
     public record SourceView(long id, long articleId, String title, boolean enabled, String status,
-                             String activeVersion, int chunkCount, String updatedAt, String lastError) {}
+                             String activeVersion, int chunkCount, String updatedAt, String lastError, String sourceType) {}
     public record SearchResult(String sourceType, String sourceRef, String title, String heading,
                                String excerpt, String version, long chunkId, long sourceId) {}
-    private record Job(long id, long sourceId, long articleId, String version) {}
+    private record Job(long id, long sourceId, String sourceType, long sourceRef, String version) {}
     private record Chunk(int index, String heading, String text) {}
-    private record Candidate(long id, long sourceId, long articleId, String version, String title,
+    private record Candidate(long id, long sourceId, String sourceType, long sourceRef, String version, String title,
                              String heading, String content, String folded, String embeddingModel) {}
     private record Ranked(Candidate candidate, double score) {}
+    private record LibraryFileRow(long id, String name, String minioKey, long size, int currentVersion, String updatedAt) {}
 
     public AiKnowledgeService(JdbcClient db, ArticleRepository articles, AiGatewayClient gateway,
-                              AiProperties properties, ObjectMapper mapper, PlatformTransactionManager txManager) {
+                              AiProperties properties, ObjectMapper mapper, PlatformTransactionManager txManager,
+                              MinioStorageService storage) {
         this.db = db;
         this.articles = articles;
         this.gateway = gateway;
         this.properties = properties;
         this.mapper = mapper;
         this.transactions = new TransactionTemplate(txManager);
+        this.storage = storage;
     }
 
     public List<SourceView> listSources() {
         return db.sql("""
-                SELECT COALESCE(s.id, 0) AS id, a.id AS article_id, a.title,
-                       COALESCE(s.enabled, FALSE) AS enabled, COALESCE(s.status, 'NOT_INDEXED') AS status,
-                       s.active_version, COALESCE(s.chunk_count, 0) AS chunk_count,
-                       COALESCE(s.updated_at, a.updated_at) AS updated_at, s.last_error
-                FROM articles a LEFT JOIN ai_knowledge_sources s
-                  ON s.source_type='ARTICLE' AND s.source_ref=a.id
-                ORDER BY COALESCE(s.updated_at, a.updated_at) DESC, a.id DESC
-                """).query((rs, n) -> new SourceView(rs.getLong("id"), rs.getLong("article_id"), rs.getString("title"),
+                SELECT id, source_ref, title, enabled, status, active_version, chunk_count, updated_at, last_error, source_type
+                FROM (
+                    SELECT COALESCE(s.id, 0) AS id, a.id AS source_ref, a.title,
+                           COALESCE(s.enabled, FALSE) AS enabled, COALESCE(s.status, 'NOT_INDEXED') AS status,
+                           s.active_version, COALESCE(s.chunk_count, 0) AS chunk_count,
+                           COALESCE(s.updated_at, a.updated_at) AS updated_at, s.last_error, 'ARTICLE' AS source_type
+                    FROM articles a LEFT JOIN ai_knowledge_sources s
+                      ON s.source_type='ARTICLE' AND s.source_ref=a.id
+                    UNION ALL
+                    SELECT COALESCE(s.id, 0) AS id, f.id AS source_ref, f.name AS title,
+                           COALESCE(s.enabled, FALSE) AS enabled, COALESCE(s.status, 'NOT_INDEXED') AS status,
+                           s.active_version, COALESCE(s.chunk_count, 0) AS chunk_count,
+                           COALESCE(s.updated_at, f.created_at) AS updated_at, s.last_error, 'FILE' AS source_type
+                    FROM files f LEFT JOIN ai_knowledge_sources s
+                      ON s.source_type='FILE' AND s.source_ref=f.id
+                    WHERE f.scope IN ('SHARED', 'INTERNAL') AND f.status = 'READY' AND f.deleted_at IS NULL
+                      AND LOWER(f.name) ~ '\\.(pdf|docx|txt|md|csv|json|xml)$'
+                ) all_sources
+                ORDER BY updated_at DESC, source_ref DESC
+                """).query((rs, n) -> new SourceView(rs.getLong("id"), rs.getLong("source_ref"), rs.getString("title"),
                 rs.getBoolean("enabled"), rs.getString("status"), rs.getString("active_version"), rs.getInt("chunk_count"),
-                rs.getObject("updated_at").toString(), rs.getString("last_error"))).list();
+                rs.getObject("updated_at").toString(), rs.getString("last_error"), rs.getString("source_type"))).list();
     }
 
     @Transactional
     public SourceView reindexArticle(long articleId) {
-        Article article = articles.findById(articleId).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
-        SourceState src = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=? FOR UPDATE")
-                .param(articleId).query((rs,n)->new SourceState(rs.getLong("id"),rs.getString("active_version"),rs.getBoolean("enabled"))).optional()
+        return reindexSource("ARTICLE", articleId);
+    }
+
+    @Transactional
+    public SourceView reindexSource(String rawType, long sourceRef) {
+        String sourceType = normalizeType(rawType);
+        String version = resolveSourceVersion(sourceType, sourceRef);
+        SourceState src = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type=? AND source_ref=? FOR UPDATE")
+                .param(sourceType).param(sourceRef).query((rs,n)->new SourceState(rs.getLong("id"),rs.getString("active_version"),rs.getBoolean("enabled"))).optional()
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
         if (!src.enabled()) throw new BusinessException(ErrorCode.INVALID_INPUT, "Hãy cho phép sử dụng tài liệu trong kho kiến thức trước.");
-        String version=fingerprint(article);
         // Reindex is a new authorization/version boundary: do not keep the
         // previous active version usable while the replacement is processing.
         db.sql("UPDATE ai_knowledge_sources SET status='PENDING',active_version=NULL,last_error=NULL,updated_at=now() WHERE id=?").param(src.id()).update();
         db.sql("INSERT INTO ai_index_jobs(knowledge_source_id,source_version,status,attempts) VALUES (?,?,'PENDING',0) ON CONFLICT(knowledge_source_id,source_version) DO UPDATE SET status='PENDING',attempts=0,error_code=NULL,updated_at=now()")
                 .param(src.id()).param(version).update();
-        return source(articleId);
+        return source(sourceType, sourceRef);
     }
 
     @Transactional
     public SourceView selectArticle(long articleId, boolean enabled, long adminId) {
-        Article article = articles.findById(articleId).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy bài hướng dẫn."));
-        String version = fingerprint(article);
-        var existing = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=? FOR UPDATE")
-                .param(articleId).query((rs, n) -> new SourceState(rs.getLong("id"), rs.getString("active_version"), rs.getBoolean("enabled"))).optional();
+        return selectSource("ARTICLE", articleId, enabled, adminId);
+    }
+
+    @Transactional
+    public SourceView selectSource(String rawType, long sourceRef, boolean enabled, long adminId) {
+        String sourceType = normalizeType(rawType);
+        String title = resolveSourceTitle(sourceType, sourceRef);
+        String version = resolveSourceVersion(sourceType, sourceRef);
+        var existing = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type=? AND source_ref=? FOR UPDATE")
+                .param(sourceType).param(sourceRef).query((rs, n) -> new SourceState(rs.getLong("id"), rs.getString("active_version"), rs.getBoolean("enabled"))).optional();
         if (!enabled) {
-            if (existing.isEmpty()) db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,enabled_by) VALUES ('ARTICLE',?,?,FALSE,'REVOKED',?)")
-                    .param(articleId).param(article.getTitle()).param(adminId).update();
+            if (existing.isEmpty()) db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,enabled_by) VALUES (?,?,?,FALSE,'REVOKED',?)")
+                    .param(sourceType).param(sourceRef).param(title).param(adminId).update();
             else db.sql("UPDATE ai_knowledge_sources SET enabled=FALSE, active_version=NULL, status='REVOKED', updated_at=now(), enabled_by=? WHERE id=?")
                     .param(adminId).param(existing.get().id()).update();
             if (existing.isPresent()) invalidateMessagesForSource(existing.get().id());
@@ -108,32 +142,32 @@ public class AiKnowledgeService {
                     SELECT 1 FROM ai_messages m
                     JOIN ai_message_sources ms ON ms.assistant_message_id=m.id
                     JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id
-                    WHERE m.conversation_id=c.id AND s.source_type='ARTICLE' AND s.source_ref=?
+                    WHERE m.conversation_id=c.id AND s.source_type=? AND s.source_ref=?
                       AND m.seq <= c.summary_upto_seq
                 )
-                """).param(articleId).update();
+                """).param(sourceType).param(sourceRef).update();
             // Defense-in-depth with V14: detach citations from chunks before deleting them so the
             // ai_message_sources rows survive even on a schema where the FK still cascades.
             if (existing.isPresent()) {
                 db.sql("UPDATE ai_message_sources SET chunk_id=NULL WHERE knowledge_source_id=?").param(existing.get().id()).update();
                 db.sql("DELETE FROM ai_document_chunks WHERE knowledge_source_id=?").param(existing.get().id()).update();
             }
-            return source(articleId);
+            return source(sourceType, sourceRef);
         }
         if (existing.isEmpty()) {
-            db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,enabled_by) VALUES ('ARTICLE',?,?,TRUE,'PENDING',?)")
-                    .param(articleId).param(article.getTitle()).param(adminId).update();
+            db.sql("INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,enabled_by) VALUES (?,?,?,TRUE,'PENDING',?)")
+                    .param(sourceType).param(sourceRef).param(title).param(adminId).update();
         } else {
             db.sql("UPDATE ai_knowledge_sources SET title=?, enabled=TRUE, status=CASE WHEN active_version=? THEN status ELSE 'PENDING' END, updated_at=now(), enabled_by=? WHERE id=?")
-                    .param(article.getTitle()).param(version).param(adminId).param(existing.get().id()).update();
+                    .param(title).param(version).param(adminId).param(existing.get().id()).update();
         }
-        var src = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
-                .param(articleId).query((rs, n) -> new SourceState(rs.getLong("id"), rs.getString("active_version"), rs.getBoolean("enabled"))).single();
+        var src = db.sql("SELECT id, active_version, enabled FROM ai_knowledge_sources WHERE source_type=? AND source_ref=?")
+                .param(sourceType).param(sourceRef).query((rs, n) -> new SourceState(rs.getLong("id"), rs.getString("active_version"), rs.getBoolean("enabled"))).single();
         // Any state change (new version, re-enable after REVOKED, first enable) must guarantee a PENDING job:
         // revoke deletes all chunks, and a leftover READY job for the same version would never re-index them.
         boolean wasEnabled = existing.map(SourceState::enabled).orElse(false);
         if (!version.equals(src.activeVersion()) || !wasEnabled) enqueueForcePending(src.id(), version);
-        return source(articleId);
+        return source(sourceType, sourceRef);
     }
 
     @Transactional
@@ -180,17 +214,20 @@ public class AiKnowledgeService {
         String foldedQuestion = fold(question);
         if (foldedQuestion.isBlank()) return List.of();
         List<Candidate> candidates = db.sql("""
-                SELECT c.id, s.id AS source_id, s.source_ref AS article_id, c.source_version, c.title,
+                SELECT c.id, s.id AS source_id, s.source_type, s.source_ref, c.source_version, c.title,
                        c.heading_path, c.content, c.content_folded, c.embedding_model
                 FROM ai_document_chunks c JOIN ai_knowledge_sources s ON s.id=c.knowledge_source_id
-                JOIN articles a ON a.id=s.source_ref
-                WHERE s.source_type='ARTICLE' AND s.enabled=TRUE AND s.status='READY'
+                LEFT JOIN articles a ON s.source_type='ARTICLE' AND a.id=s.source_ref
+                LEFT JOIN files f ON s.source_type='FILE' AND f.id=s.source_ref
+                WHERE s.source_type IN ('ARTICLE','FILE') AND s.enabled=TRUE AND s.status='READY'
                   AND s.active_version=c.source_version
+                  AND ((s.source_type='ARTICLE' AND a.id IS NOT NULL)
+                    OR (s.source_type='FILE' AND f.id IS NOT NULL AND f.scope IN ('SHARED','INTERNAL') AND f.status='READY' AND f.deleted_at IS NULL))
                   AND (c.search_vector @@ plainto_tsquery('simple', ?) OR c.content_folded LIKE ?)
                 ORDER BY ts_rank(c.search_vector, plainto_tsquery('simple', ?)) DESC, s.id, c.chunk_index LIMIT 500
                 """).param(foldedQuestion).param("%" + foldedQuestion + "%").param(foldedQuestion)
-                .query((rs, n) -> new Candidate(rs.getLong("id"), rs.getLong("source_id"), rs.getLong("article_id"),
-                rs.getString("source_version"), rs.getString("title"), rs.getString("heading_path"),
+                .query((rs, n) -> new Candidate(rs.getLong("id"), rs.getLong("source_id"), rs.getString("source_type"),
+                rs.getLong("source_ref"), rs.getString("source_version"), rs.getString("title"), rs.getString("heading_path"),
                 rs.getString("content"), rs.getString("content_folded"), rs.getString("embedding_model"))).list();
         var lexical = candidates.stream().map(c -> new Ranked(c, lexicalScore(foldedQuestion, c.folded(), c.title())))
                 .filter(r -> r.score() > 0).sorted(Comparator.comparingDouble(Ranked::score).reversed()).limit(40).toList();
@@ -210,18 +247,21 @@ public class AiKnowledgeService {
                 if (!queryVector.isEmpty() && queryVector.size() <= 2_000) {
                     String vectorLiteral = mapper.writeValueAsString(queryVector);
                     vector = db.sql("""
-                            SELECT c.id, s.id AS source_id, s.source_ref AS article_id, c.source_version, c.title,
+                            SELECT c.id, s.id AS source_id, s.source_type, s.source_ref, c.source_version, c.title,
                                    c.heading_path, c.content, c.content_folded, c.embedding_model,
                                    c.embedding_vector <=> CAST(? AS vector) AS distance
                             FROM ai_document_chunks c JOIN ai_knowledge_sources s ON s.id=c.knowledge_source_id
-                            JOIN articles a ON a.id=s.source_ref
-                            WHERE s.source_type='ARTICLE' AND s.enabled=TRUE AND s.status='READY'
+                            LEFT JOIN articles a ON s.source_type='ARTICLE' AND a.id=s.source_ref
+                            LEFT JOIN files f ON s.source_type='FILE' AND f.id=s.source_ref
+                            WHERE s.source_type IN ('ARTICLE','FILE') AND s.enabled=TRUE AND s.status='READY'
                               AND s.active_version=c.source_version AND c.embedding_vector IS NOT NULL
+                              AND ((s.source_type='ARTICLE' AND a.id IS NOT NULL)
+                                OR (s.source_type='FILE' AND f.id IS NOT NULL AND f.scope IN ('SHARED','INTERNAL') AND f.status='READY' AND f.deleted_at IS NULL))
                               AND c.embedding_model=? AND vector_dims(c.embedding_vector)=?
                             ORDER BY c.embedding_vector <=> CAST(? AS vector) LIMIT 40
                             """).param(vectorLiteral).param(model).param(queryVector.size()).param(vectorLiteral)
-                            .query((rs,n)->new Ranked(new Candidate(rs.getLong("id"),rs.getLong("source_id"),rs.getLong("article_id"),
-                                    rs.getString("source_version"),rs.getString("title"),rs.getString("heading_path"),
+                            .query((rs,n)->new Ranked(new Candidate(rs.getLong("id"),rs.getLong("source_id"),rs.getString("source_type"),
+                                    rs.getLong("source_ref"),rs.getString("source_version"),rs.getString("title"),rs.getString("heading_path"),
                                     rs.getString("content"),rs.getString("content_folded"),rs.getString("embedding_model")),
                                     1.0-rs.getDouble("distance"))).list();
                 }
@@ -236,7 +276,7 @@ public class AiKnowledgeService {
         return ranks.entrySet().stream().sorted(Map.Entry.<Long, Double>comparingByValue().reversed()).limit(Math.max(1, Math.min(8, topK)))
                 .map(e -> {
                     Candidate c = byId.get(e.getKey());
-                    return new SearchResult("ARTICLE", Long.toString(c.articleId()), c.title(), c.heading(), excerpt(c.content()), c.version(), c.id(), c.sourceId());
+                    return new SearchResult(c.sourceType(), Long.toString(c.sourceRef()), c.title(), c.heading(), excerpt(c.content()), c.version(), c.id(), c.sourceId());
                 }).toList();
     }
 
@@ -284,6 +324,12 @@ public class AiKnowledgeService {
                 return db.sql("SELECT EXISTS(SELECT 1 FROM ai_knowledge_sources s JOIN ai_document_chunks c ON c.knowledge_source_id=s.id WHERE s.source_type='ARTICLE' AND s.source_ref=? AND s.enabled=TRUE AND s.status='READY' AND s.active_version=? AND c.id=? AND c.source_version=s.active_version)")
                         .param(id).param(result.version()).param(result.chunkId()).query(Boolean.class).single();
             }
+            if ("FILE".equals(result.sourceType())) {
+                LibraryFileRow file = findLiveFile(id);
+                if (file == null || !result.version().equals(fingerprint(file))) return false;
+                return db.sql("SELECT EXISTS(SELECT 1 FROM ai_knowledge_sources s JOIN ai_document_chunks c ON c.knowledge_source_id=s.id WHERE s.source_type='FILE' AND s.source_ref=? AND s.enabled=TRUE AND s.status='READY' AND s.active_version=? AND c.id=? AND c.source_version=s.active_version)")
+                        .param(id).param(result.version()).param(result.chunkId()).query(Boolean.class).single();
+            }
             if ("BHXH".equals(result.sourceType())) {
                 var row = db.sql("SELECT ma_tinh,ten_tinh,ma_xa,ten_xa,ma_cq,ten_cq FROM bhxh WHERE id=?")
                         .param(id).query((rs,n)->new BhxhRow(id,rs.getString("ma_tinh"),rs.getString("ten_tinh"),rs.getString("ma_xa"),rs.getString("ten_xa"),rs.getString("ma_cq"),rs.getString("ten_cq"))).optional();
@@ -295,14 +341,17 @@ public class AiKnowledgeService {
 
     public SearchResult openSource(long userId, UUID messageId, int citation) {
         return db.sql("""
-                SELECT m.conversation_id, cv.user_id, m.knowledge_invalidated, ms.source_type, ms.source_ref, ms.source_title, ms.heading_path,
+                SELECT m.conversation_id, cv.user_id, u.role AS user_role, m.knowledge_invalidated, ms.source_type, ms.source_ref, ms.source_title, ms.heading_path,
                        ms.excerpt, ms.source_version, ms.knowledge_source_id, s.enabled, s.status, s.active_version,
-                       a.id AS article_id, c.content, c.source_version AS chunk_version,
+                       a.id AS article_id, f.id AS file_id, f.scope AS file_scope, f.status AS file_status, f.deleted_at AS file_deleted_at,
+                       c.content, c.source_version AS chunk_version,
                        h.id AS bhxh_id, h.ma_tinh, h.ten_tinh, h.ma_xa, h.ten_xa, h.ma_cq, h.ten_cq
                 FROM ai_message_sources ms JOIN ai_messages m ON m.id=ms.assistant_message_id
                 JOIN ai_conversations cv ON cv.id=m.conversation_id
+                JOIN users u ON u.id=cv.user_id
                 LEFT JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id
                 LEFT JOIN articles a ON ms.source_type='ARTICLE' AND a.id::text=ms.source_ref
+                LEFT JOIN files f ON ms.source_type='FILE' AND f.id::text=ms.source_ref
                 LEFT JOIN ai_document_chunks c ON c.id=ms.chunk_id
                 LEFT JOIN bhxh h ON ms.source_type='BHXH' AND h.id::text=ms.source_ref
                 WHERE ms.assistant_message_id=? AND ms.citation_no=? AND cv.user_id=? AND cv.deleted_at IS NULL
@@ -315,6 +364,19 @@ public class AiKnowledgeService {
                             || !rs.getString("source_version").equals(rs.getString("active_version"))
                             || rs.getLong("article_id") == 0 || !rs.getString("source_version").equals(rs.getString("chunk_version"))))
                         throw new BusinessException(ErrorCode.NOT_FOUND, "Nguồn này đã được cập nhật hoặc thu hồi.");
+                    if ("FILE".equals(type)) {
+                        String fileScope = rs.getString("file_scope");
+                        if (!rs.getBoolean("enabled") || !"READY".equals(rs.getString("status"))
+                                || !rs.getString("source_version").equals(rs.getString("active_version"))
+                                || rs.getObject("file_id") == null || !"READY".equals(rs.getString("file_status"))
+                                || rs.getObject("file_deleted_at") != null
+                                || !rs.getString("source_version").equals(rs.getString("chunk_version"))) {
+                            throw new BusinessException(ErrorCode.NOT_FOUND, "Nguồn này đã được cập nhật hoặc thu hồi.");
+                        }
+                        if ("INTERNAL".equals(fileScope) && !"ADMIN".equals(rs.getString("user_role"))) {
+                            throw new BusinessException(ErrorCode.NOT_FOUND, "Bạn không có quyền mở tài liệu nội bộ này.");
+                        }
+                    }
                     if ("BHXH".equals(type)) {
                         if (rs.getObject("bhxh_id") == null) throw new BusinessException(ErrorCode.NOT_FOUND, "Nguồn BHXH không còn tồn tại.");
                         BhxhRow live = new BhxhRow(rs.getLong("bhxh_id"),rs.getString("ma_tinh"),rs.getString("ten_tinh"),rs.getString("ma_xa"),rs.getString("ten_xa"),rs.getString("ma_cq"),rs.getString("ten_cq"));
@@ -330,6 +392,7 @@ public class AiKnowledgeService {
         // Keep the source row as a tombstone. Deleting it would destroy the
         // provenance relation and could make old assistant content visible.
         db.sql("UPDATE ai_knowledge_sources s SET enabled=FALSE, active_version=NULL, status='REVOKED', last_error='SOURCE_DELETED', updated_at=now() WHERE s.source_type='ARTICLE' AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=s.source_ref) AND (s.enabled=TRUE OR s.status<>'REVOKED')").update();
+        db.sql("UPDATE ai_knowledge_sources s SET enabled=FALSE, active_version=NULL, status='REVOKED', last_error='SOURCE_DELETED', updated_at=now() WHERE s.source_type='FILE' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.id=s.source_ref AND f.scope IN ('SHARED','INTERNAL') AND f.status='READY' AND f.deleted_at IS NULL) AND (s.enabled=TRUE OR s.status<>'REVOKED')").update();
         Job job = claimJob();
         if (job == null) return;
         try { process(job); }
@@ -346,8 +409,8 @@ public class AiKnowledgeService {
 
     private Job claimJob() {
         return transactions.execute(status -> {
-            var row = db.sql("SELECT j.id, j.knowledge_source_id, s.source_ref AS article_id, j.source_version FROM ai_index_jobs j JOIN ai_knowledge_sources s ON s.id=j.knowledge_source_id WHERE (j.status IN ('PENDING','FAILED') OR (j.status='PROCESSING' AND j.updated_at < now() - interval '10 minutes')) AND j.attempts < 3 AND s.enabled=TRUE ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED")
-                    .query((rs, n) -> new Job(rs.getLong("id"), rs.getLong("knowledge_source_id"), rs.getLong("article_id"), rs.getString("source_version"))).optional();
+            var row = db.sql("SELECT j.id, j.knowledge_source_id, s.source_type, s.source_ref, j.source_version FROM ai_index_jobs j JOIN ai_knowledge_sources s ON s.id=j.knowledge_source_id WHERE (j.status IN ('PENDING','FAILED') OR (j.status='PROCESSING' AND j.updated_at < now() - interval '10 minutes')) AND j.attempts < 3 AND s.enabled=TRUE ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED")
+                    .query((rs, n) -> new Job(rs.getLong("id"), rs.getLong("knowledge_source_id"), rs.getString("source_type"), rs.getLong("source_ref"), rs.getString("source_version"))).optional();
             if (row.isEmpty()) return null;
             if (isStale(row.get())) {
                 db.sql("UPDATE ai_index_jobs SET status='CANCELLED', error_code='STALE_VERSION', updated_at=now() WHERE id=?")
@@ -361,9 +424,27 @@ public class AiKnowledgeService {
     }
 
     private void process(Job job) throws Exception {
-        Article article = articles.findById(job.articleId()).orElseThrow();
-        if (!job.version().equals(fingerprint(article))) throw new IllegalStateException("STALE_VERSION");
-        List<Chunk> chunks = chunks(article.getBodyMarkdown());
+        String title;
+        String body;
+        String metadata;
+        if ("FILE".equals(job.sourceType())) {
+            LibraryFileRow file = findLiveFile(job.sourceRef());
+            if (file == null || !job.version().equals(fingerprint(file))) throw new IllegalStateException("STALE_VERSION");
+            title = file.name();
+            byte[] bytes;
+            try (InputStream stream = storage.open(file.minioKey())) {
+                bytes = stream.readNBytes(25 * 1024 * 1024);
+            }
+            body = extractFileText(file.name(), bytes);
+            metadata = mapper.writeValueAsString(Map.of("fileId", file.id(), "updatedAt", file.updatedAt()));
+        } else {
+            Article article = articles.findById(job.sourceRef()).orElseThrow();
+            if (!job.version().equals(fingerprint(article))) throw new IllegalStateException("STALE_VERSION");
+            title = article.getTitle();
+            body = article.getBodyMarkdown();
+            metadata = mapper.writeValueAsString(Map.of("articleId", article.getId(), "updatedAt", article.getUpdatedAt().toString()));
+        }
+        List<Chunk> chunks = chunks(body);
         if (chunks.isEmpty()) throw new IllegalStateException("EMPTY_SOURCE");
         var vectors = new ArrayList<String>(chunks.size());
         boolean embeddingsAvailable = !properties.getEmbeddingModel().isBlank();
@@ -382,10 +463,9 @@ public class AiKnowledgeService {
             } catch (Exception ex) { embeddingsAvailable = false; vectors.clear(); }
         }
         boolean keywordOnly = !embeddingsAvailable;
-        String metadata = mapper.writeValueAsString(Map.of("articleId", article.getId(), "updatedAt", article.getUpdatedAt().toString()));
+        String finalTitle = title;
         transactions.executeWithoutResult(tx -> {
-            Article latest = articles.findById(job.articleId()).orElseThrow();
-            if (!job.version().equals(fingerprint(latest))) throw new IllegalStateException("STALE_VERSION");
+            if (isStale(job)) throw new IllegalStateException("STALE_VERSION");
             Boolean enabled = db.sql("SELECT enabled FROM ai_knowledge_sources WHERE id=? AND active_version IS NULL FOR UPDATE")
                     .param(job.sourceId()).query(Boolean.class).optional().orElse(false);
             if (!enabled) throw new IllegalStateException("SOURCE_REVOKED");
@@ -405,14 +485,14 @@ public class AiKnowledgeService {
                 Chunk chunk = chunks.get(i);
                 String vectorJson = keywordOnly ? null : vectors.get(i);
                 var insert = db.sql(insertSql)
-                        .param(job.sourceId()).param(job.version()).param(chunk.index()).param(latest.getTitle()).param(chunk.heading())
-                        .param(chunk.text()).param(fold(chunk.text() + " " + latest.getTitle())).param(metadata)
+                        .param(job.sourceId()).param(job.version()).param(chunk.index()).param(finalTitle).param(chunk.heading())
+                        .param(chunk.text()).param(fold(chunk.text() + " " + finalTitle)).param(metadata)
                         .param(keywordOnly ? null : properties.getEmbeddingModel()).param(vectorJson);
                 if (!keywordOnly) insert.param(vectorJson);
                 insert.update();
             }
             int activated = db.sql("UPDATE ai_knowledge_sources SET title=?, active_version=?, status='READY', chunk_count=?, last_error=?, updated_at=now() WHERE id=? AND enabled=TRUE AND active_version IS NULL")
-                    .param(latest.getTitle()).param(job.version()).param(chunks.size()).param(keywordOnly ? "KEYWORD_FALLBACK" : null).param(job.sourceId()).update();
+                    .param(finalTitle).param(job.version()).param(chunks.size()).param(keywordOnly ? "KEYWORD_FALLBACK" : null).param(job.sourceId()).update();
             if (activated == 0) throw new IllegalStateException("SOURCE_REVOKED");
             db.sql("UPDATE ai_index_jobs SET status='READY', error_code=NULL, updated_at=now() WHERE id=?").param(job.id()).update();
         });
@@ -426,7 +506,11 @@ public class AiKnowledgeService {
     }
 
     private boolean isStale(Job job) {
-        return articles.findById(job.articleId()).map(a -> !job.version().equals(fingerprint(a))).orElse(true);
+        if ("FILE".equals(job.sourceType())) {
+            LibraryFileRow f = findLiveFile(job.sourceRef());
+            return f == null || !job.version().equals(fingerprint(f));
+        }
+        return articles.findById(job.sourceRef()).map(a -> !job.version().equals(fingerprint(a))).orElse(true);
     }
 
     private void invalidateMessagesForSource(long sourceId) {
@@ -434,10 +518,68 @@ public class AiKnowledgeService {
                 .param(sourceId).update();
     }
 
+    private SourceView source(String sourceType, long sourceRef) {
+        return db.sql("SELECT id, source_ref, title, enabled, status, active_version, chunk_count, updated_at, last_error, source_type FROM ai_knowledge_sources WHERE source_type=? AND source_ref=?")
+                .param(sourceType).param(sourceRef).query((rs, n) -> new SourceView(rs.getLong("id"), rs.getLong("source_ref"), rs.getString("title"), rs.getBoolean("enabled"), rs.getString("status"), rs.getString("active_version"), rs.getInt("chunk_count"), rs.getObject("updated_at").toString(), rs.getString("last_error"), rs.getString("source_type"))).optional().orElseThrow();
+    }
 
-    private SourceView source(long articleId) {
-        return db.sql("SELECT id, source_ref AS article_id, title, enabled, status, active_version, chunk_count, updated_at, last_error FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
-                .param(articleId).query((rs, n) -> new SourceView(rs.getLong("id"), rs.getLong("article_id"), rs.getString("title"), rs.getBoolean("enabled"), rs.getString("status"), rs.getString("active_version"), rs.getInt("chunk_count"), rs.getObject("updated_at").toString(), rs.getString("last_error"))).optional().orElseThrow();
+    private static String normalizeType(String raw) {
+        if ("FILE".equalsIgnoreCase(raw)) return "FILE";
+        if ("ARTICLE".equalsIgnoreCase(raw) || raw == null || raw.isBlank()) return "ARTICLE";
+        throw new BusinessException(ErrorCode.INVALID_INPUT, "Loại nguồn kiến thức không hợp lệ.");
+    }
+
+    private String resolveSourceTitle(String sourceType, long sourceRef) {
+        if ("FILE".equals(sourceType)) {
+            LibraryFileRow f = findLiveFile(sourceRef);
+            if (f == null) throw new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy tệp kho tài liệu hợp lệ.");
+            return f.name();
+        }
+        return articles.findById(sourceRef).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy bài hướng dẫn.")).getTitle();
+    }
+
+    private String resolveSourceVersion(String sourceType, long sourceRef) {
+        if ("FILE".equals(sourceType)) {
+            LibraryFileRow f = findLiveFile(sourceRef);
+            if (f == null) throw new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy tệp kho tài liệu hợp lệ.");
+            return fingerprint(f);
+        }
+        Article a = articles.findById(sourceRef).orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy bài hướng dẫn."));
+        return fingerprint(a);
+    }
+
+    private LibraryFileRow findLiveFile(long fileId) {
+        return db.sql("SELECT id, name, minio_key, size, current_version, created_at FROM files WHERE id=? AND scope IN ('SHARED','INTERNAL') AND status='READY' AND deleted_at IS NULL")
+                .param(fileId)
+                .query((rs, n) -> new LibraryFileRow(rs.getLong("id"), rs.getString("name"), rs.getString("minio_key"),
+                        rs.getLong("size"), rs.getInt("current_version"), rs.getObject("created_at").toString()))
+                .optional().orElse(null);
+    }
+
+    private static String fingerprint(LibraryFileRow file) {
+        return fingerprint("FILE\u0000" + file.id() + "\u0000" + file.minioKey() + "\u0000" + file.currentVersion() + "\u0000" + file.size());
+    }
+
+    private static String extractFileText(String fileName, byte[] bytes) throws Exception {
+        String lower = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".pdf")) {
+            try (var doc = Loader.loadPDF(bytes)) {
+                return new PDFTextStripper().getText(doc);
+            }
+        }
+        if (lower.endsWith(".docx")) {
+            try (var zin = new ZipInputStream(new ByteArrayInputStream(bytes))) {
+                ZipEntry entry;
+                while ((entry = zin.getNextEntry()) != null) {
+                    if ("word/document.xml".equals(entry.getName())) {
+                        String xml = new String(zin.readAllBytes(), StandardCharsets.UTF_8);
+                        return xml.replaceAll("</w:p>", "\n").replaceAll("</w:tr>", "\n").replaceAll("<[^>]+>", " ");
+                    }
+                }
+            }
+            return "";
+        }
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     private static List<Chunk> chunks(String markdown) {

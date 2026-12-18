@@ -76,9 +76,21 @@ public class AdminAiController {
         return ApiResponse.success(knowledge.selectArticle(articleId, enabled, actor.id()));
     }
 
+    @PutMapping("/knowledge/{sourceType}/{sourceRef}")
+    public ApiResponse<AiKnowledgeService.SourceView> selectTyped(@PathVariable String sourceType,
+            @PathVariable long sourceRef, @RequestParam boolean enabled, @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(knowledge.selectSource(sourceType, sourceRef, enabled, actor.id()));
+    }
+
     @PostMapping("/knowledge/{articleId}/reindex")
     public ApiResponse<AiKnowledgeService.SourceView> reindex(@PathVariable long articleId) {
         return ApiResponse.success(knowledge.reindexArticle(articleId));
+    }
+
+    @PostMapping("/knowledge/{sourceType}/{sourceRef}/reindex")
+    public ApiResponse<AiKnowledgeService.SourceView> reindexTyped(@PathVariable String sourceType,
+            @PathVariable long sourceRef) {
+        return ApiResponse.success(knowledge.reindexSource(sourceType, sourceRef));
     }
 
     @PutMapping("/quotas/{userId}")

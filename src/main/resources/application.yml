@@ -1,6 +1,7 @@
 server:
   address: ${SERVER_ADDRESS:0.0.0.0}
   port: ${SERVER_PORT:8080}
+  forward-headers-strategy: native
 
 spring:
   jackson:
@@ -29,7 +30,6 @@ spring:
     multipart:
       max-file-size: ${AI_MAX_UPLOAD_SIZE_MB:20}MB
       max-request-size: ${AI_MAX_REQUEST_SIZE_MB:22}MB
-      max-request-size: ${AI_MAX_UPLOAD_SIZE_MB:20}MB
 
 app:
   jwt:

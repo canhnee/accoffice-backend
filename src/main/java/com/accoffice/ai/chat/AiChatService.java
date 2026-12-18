@@ -67,11 +67,14 @@ public class AiChatService {
 
     public List<Message> messages(long userId, UUID conversationId) {
         requireConversation(userId,conversationId);
-        return db.sql("SELECT id,role,content,status,rag_enabled,created_at FROM ai_messages WHERE conversation_id=? ORDER BY seq")
+        return db.sql("SELECT id,role,content,status,rag_enabled,knowledge_dependent,knowledge_invalidated,created_at FROM ai_messages WHERE conversation_id=? ORDER BY seq")
                 .param(conversationId).query((r,n)->{
                     UUID id=r.getObject("id",UUID.class); String role=r.getString("role");
                     List<AiKnowledgeService.SearchResult> currentSources=sources(id,userId);
-                    boolean staleCitation="ASSISTANT".equals(role)&&sourceCount(id)>currentSources.size();
+                    // sourceCount is retained as a compatibility fallback for rows
+                    // written before V15; new rows also carry immutable provenance.
+                    boolean staleCitation="ASSISTANT".equals(role) && (r.getBoolean("knowledge_dependent") || r.getBoolean("rag_enabled"))
+                            && (r.getBoolean("knowledge_invalidated") || sourceCount(id)>currentSources.size());
                     String content=staleCitation?"Câu trả lời đã được ẩn vì một nguồn tham khảo đã thay đổi hoặc bị thu hồi.":r.getString("content");
                     return new Message(id,role,content,r.getString("status"),r.getBoolean("rag_enabled"),r.getObject("created_at",OffsetDateTime.class),currentSources);
                 }).list();
@@ -114,7 +117,7 @@ public class AiChatService {
                 .param(conversationTitle).param(input.conversationId()).update();
         SseEmitter emitter=new SseEmitter((long)properties.getRequestTimeoutSeconds()*1000+15000);
         AtomicBoolean stopped=new AtomicBoolean(); stops.put(requestId,new Running(userId,stopped));
-        emitter.onCompletion(()->stops.remove(requestId)); emitter.onTimeout(()->{stop(userId,requestId);emitter.complete();});
+        emitter.onCompletion(()->{stopped.set(true);stops.remove(requestId);}); emitter.onTimeout(()->{stop(userId,requestId);emitter.complete();});
         Runnable launch=()->CompletableFuture.runAsync(()->generate(userId,input,requestId,userMessage,assistantMessage,emitter,stopped));
         if(TransactionSynchronizationManager.isSynchronizationActive())
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){@Override public void afterCommit(){launch.run();}});
@@ -175,18 +178,26 @@ public class AiChatService {
                     if(!line.startsWith("data:"))continue;
                     String data=line.substring(5).strip(); if(data.equals("[DONE]"))break;
                     JsonNode chunk; try{chunk=mapper.readTree(data);}catch(Exception ignored){continue;}
-                    String delta=AiGatewayClient.delta(chunk); if(!delta.isEmpty()){answer.append(delta);emitter.send(SseEmitter.event().name("delta").data(mapper.writeValueAsString(delta)));}
+                    String delta=AiGatewayClient.delta(chunk); if(!delta.isEmpty()){answer.append(delta);if(!safeSend(emitter, SseEmitter.event().name("delta").data(mapper.writeValueAsString(delta)))){stopped.set(true);break;}}
                     JsonNode u=chunk.path("usage"); responsePromptTokens=Math.max(responsePromptTokens,u.path("prompt_tokens").asLong(0)); responseCompletionTokens=Math.max(responseCompletionTokens,u.path("completion_tokens").asLong(0));
                 }
             }
             promptTokens += responsePromptTokens; completionTokens += responseCompletionTokens; totalsCombined=true;
-            refs.removeIf(ref -> !knowledge.isCurrent(ref));
+            boolean invalidated = refs.stream().anyMatch(ref -> !knowledge.isCurrent(ref));
+            if (invalidated) {
+                db.sql("UPDATE ai_messages SET content='',status='FAILED',error_code='SOURCE_REVOKED',completed_at=now(),knowledge_dependent=TRUE,knowledge_invalidated=TRUE,knowledge_invalidated_at=COALESCE(knowledge_invalidated_at,now()) WHERE id=?")
+                        .param(assistantId).update();
+                usage.finish(userId,requestId,"FAILED",model,promptTokens,completionTokens,"SOURCE_REVOKED");
+                safeSend(emitter, SseEmitter.event().name("source_invalidated").data(Map.of("messageId",assistantId.toString(),"status","FAILED")));
+                emitter.complete();
+                return;
+            }
             if(!refs.isEmpty()) saveSources(assistantId,refs);
             String status=stopped.get()?"STOPPED":"COMPLETED";
             db.sql("UPDATE ai_messages SET content=?,status=?,prompt_tokens=?,completion_tokens=?,completed_at=now() WHERE id=?")
                     .param(answer.toString()).param(status).param(promptTokens).param(completionTokens).param(assistantId).update();
             usage.finish(userId,requestId,stopped.get()?"STOPPED":"SUCCEEDED",model,promptTokens,completionTokens,null);
-            emitter.send(SseEmitter.event().name("done").data(Map.of("messageId",assistantId.toString(),"status",status,"sources",refs)));
+            safeSend(emitter, SseEmitter.event().name("done").data(Map.of("messageId",assistantId.toString(),"status",status,"sources",refs)));
             emitter.complete();
         } catch(Exception ex) {
             String safe=ex instanceof com.accoffice.ai.gateway.AiGatewayException a?a.getKind().name():"PROVIDER";
@@ -194,31 +205,32 @@ public class AiChatService {
             if(stopped.get()) {
                 db.sql("UPDATE ai_messages SET content=?,status='STOPPED',prompt_tokens=?,completion_tokens=?,completed_at=now() WHERE id=?").param(answer.toString()).param(promptTokens).param(completionTokens).param(assistantId).update();
                 usage.finish(userId,requestId,"STOPPED",model,promptTokens,completionTokens,null);
-                try{emitter.send(SseEmitter.event().name("done").data(Map.of("messageId",assistantId.toString(),"status","STOPPED")));emitter.complete();}catch(Exception ignored){emitter.complete();}
+                emitter.complete();
             } else {
                 db.sql("UPDATE ai_messages SET content=?,status='FAILED',error_code=?,completed_at=now() WHERE id=?").param(answer.toString()).param(safe).param(assistantId).update();
                 usage.finish(userId,requestId,"FAILED",model,promptTokens,completionTokens,safe);
-                try{emitter.send(SseEmitter.event().name("error").data(Map.of("code",safe,"message","Không thể hoàn tất câu trả lời. Hãy thử lại.")));emitter.complete();}catch(Exception ignored){emitter.complete();}
+                safeSend(emitter, SseEmitter.event().name("error").data(Map.of("code",safe,"message","Không thể hoàn tất câu trả lời. Hãy thử lại.")));
+                emitter.complete();
             }
         } finally { if(stream!=null)try{stream.close();}catch(Exception ignored){} stops.remove(requestId); }
     }
 
     private ConversationContext conversationContext(UUID conversationId, UUID currentUserMessageId) {
-        var state = db.sql("SELECT summary, summary_upto_seq FROM ai_conversations WHERE id=?")
+        var state = db.sql("SELECT CASE WHEN EXISTS (SELECT 1 FROM ai_messages x WHERE x.conversation_id=ai_conversations.id AND x.knowledge_invalidated=TRUE AND x.seq<=ai_conversations.summary_upto_seq) THEN '' ELSE summary END AS summary, summary_upto_seq FROM ai_conversations WHERE id=?")
                 .param(conversationId).query((r,n)->new ConversationContext(r.getString("summary"),r.getLong("summary_upto_seq"),List.of())).single();
         // Redact ASSISTANT messages whose RAG sources have since been revoked or changed.
         // This prevents leaked content from reaching the Gateway even when useKnowledge=false.
         var history = db.sql("""
                 SELECT m.seq, m.role,
-                  CASE WHEN m.role='ASSISTANT' AND m.rag_enabled=TRUE
-                       AND EXISTS (
+                  CASE WHEN m.role='ASSISTANT' AND (m.knowledge_dependent=TRUE OR m.rag_enabled=TRUE) AND (m.knowledge_invalidated=TRUE OR
+                       EXISTS (
                            SELECT 1 FROM ai_message_sources ms
                            LEFT JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id
                            WHERE ms.assistant_message_id=m.id
                              AND (s.id IS NULL OR s.enabled=FALSE OR s.status='REVOKED'
                                   OR s.active_version IS NULL OR s.active_version != ms.source_version)
                        )
-                  THEN '[Câu trả lời đã ẩn vì nguồn tham khảo đã bị thu hồi hoặc cập nhật.]'
+                  ) THEN '[Câu trả lời đã ẩn vì nguồn tham khảo đã bị thu hồi hoặc cập nhật.]'
                   ELSE m.content
                   END AS content
                 FROM ai_messages m
@@ -238,6 +250,7 @@ public class AiChatService {
         return out.toString();
     }
     private void saveSources(UUID messageId,List<AiKnowledgeService.SearchResult> refs) {
+        db.sql("UPDATE ai_messages SET knowledge_dependent=TRUE WHERE id=?").param(messageId).update();
         for(int i=0;i<refs.size();i++) { var r=refs.get(i);
             db.sql("INSERT INTO ai_message_sources(assistant_message_id,citation_no,source_type,source_ref,source_title,heading_path,excerpt,knowledge_source_id,source_version,chunk_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
                     .param(messageId).param(i+1).param(r.sourceType()).param(r.sourceRef()).param(r.title()).param(r.heading()==null?"":r.heading()).param(r.excerpt()).param(r.sourceId()==0?null:r.sourceId()).param(r.version()).param(r.chunkId()==0?null:r.chunkId()).update();
@@ -255,6 +268,9 @@ public class AiChatService {
     }
     private int sourceCount(UUID messageId) {
         return db.sql("SELECT count(*) FROM ai_message_sources WHERE assistant_message_id=?").param(messageId).query(Integer.class).single();
+    }
+    private boolean safeSend(SseEmitter emitter, Object event) {
+        try { emitter.send(event); return true; } catch (IllegalStateException | java.io.IOException ignored) { return false; }
     }
     private void requireConversation(long userId,UUID id) { if(db.sql("SELECT EXISTS(SELECT 1 FROM ai_conversations WHERE id=? AND user_id=? AND deleted_at IS NULL)").param(id).param(userId).query(Boolean.class).single()==false)throw new BusinessException(ErrorCode.NOT_FOUND,"Không tìm thấy cuộc trò chuyện."); }
     private Conversation oneConversation(long userId,UUID id) { return db.sql("SELECT id,title,created_at,updated_at FROM ai_conversations WHERE id=? AND user_id=? AND deleted_at IS NULL").param(id).param(userId).query((r,n)->new Conversation(r.getObject("id",UUID.class),r.getString("title"),r.getObject("created_at",OffsetDateTime.class),r.getObject("updated_at",OffsetDateTime.class))).single(); }

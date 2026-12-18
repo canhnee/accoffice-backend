@@ -27,10 +27,9 @@ import static org.junit.jupiter.api.Assertions.*;
 @SpringBootTest(properties = {
         "spring.datasource.url=${TEST_DB_URL}",
         "BOOTSTRAP_ADMIN_PASSWORD=",
-        // V13 installs pgvector objects only when the server provides the extension, so the
-        // full chain (V13+V14) applies on plain PostgreSQL too. Set TEST_FLYWAY_TARGET=12
-        // only to reproduce the pre-V13 schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:14}"
+        // V13 requires pgvector; V15 adds immutable RAG provenance columns. Set
+        // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:15}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -229,6 +228,7 @@ class AiCoreIntegrationTest {
                 .param(assistantMsgId).param(conv.id()).update();
         db.sql("INSERT INTO ai_message_sources(assistant_message_id,citation_no,source_type,source_ref,source_title,heading_path,excerpt,knowledge_source_id,source_version,chunk_id) VALUES (?,1,'ARTICLE',?,?,?,?,?,?,?)")
                 .param(assistantMsgId).param(Long.toString(articleId)).param(article.getTitle()).param("").param("body content").param(sourceId).param("v1").param(chunkId).update();
+        db.sql("UPDATE ai_messages SET knowledge_dependent=TRUE WHERE id=?").param(assistantMsgId).update();
 
         // Delete the chunk (simulates revoke/reindex)
         db.sql("DELETE FROM ai_document_chunks WHERE id=?").param(chunkId).update();
@@ -242,6 +242,8 @@ class AiCoreIntegrationTest {
         Long chunkIdAfter = db.sql("SELECT chunk_id FROM ai_message_sources WHERE assistant_message_id=?")
                 .param(assistantMsgId).query(Long.class).optional().orElse(null);
         assertNull(chunkIdAfter, "chunk_id must be NULL after chunk is deleted");
+        assertTrue(db.sql("SELECT knowledge_invalidated FROM ai_messages WHERE id=?").param(assistantMsgId).query(Boolean.class).single(),
+                "Deleting a cited chunk must leave immutable invalidation evidence");
 
         // messages() must show stale-citation marker (sourceCount=1 but sources() empty)
         var msgs = chat.messages(userA, conv.id());

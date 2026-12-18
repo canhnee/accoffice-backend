@@ -81,7 +81,9 @@ public class AiKnowledgeService {
                 .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND));
         if (!src.enabled()) throw new BusinessException(ErrorCode.INVALID_INPUT, "Hãy cho phép sử dụng tài liệu trong kho kiến thức trước.");
         String version=fingerprint(article);
-        db.sql("UPDATE ai_knowledge_sources SET status='PENDING',last_error=NULL,updated_at=now() WHERE id=?").param(src.id()).update();
+        // Reindex is a new authorization/version boundary: do not keep the
+        // previous active version usable while the replacement is processing.
+        db.sql("UPDATE ai_knowledge_sources SET status='PENDING',active_version=NULL,last_error=NULL,updated_at=now() WHERE id=?").param(src.id()).update();
         db.sql("INSERT INTO ai_index_jobs(knowledge_source_id,source_version,status,attempts) VALUES (?,?,'PENDING',0) ON CONFLICT(knowledge_source_id,source_version) DO UPDATE SET status='PENDING',attempts=0,error_code=NULL,updated_at=now()")
                 .param(src.id()).param(version).update();
         return source(articleId);
@@ -98,6 +100,7 @@ public class AiKnowledgeService {
                     .param(articleId).param(article.getTitle()).param(adminId).update();
             else db.sql("UPDATE ai_knowledge_sources SET enabled=FALSE, active_version=NULL, status='REVOKED', updated_at=now(), enabled_by=? WHERE id=?")
                     .param(adminId).param(existing.get().id()).update();
+            if (existing.isPresent()) invalidateMessagesForSource(existing.get().id());
             // Invalidate conversation summaries that reference revoked content so context does not leak it.
             db.sql("""
                 UPDATE ai_conversations c SET summary='', summary_upto_seq=0, updated_at=now()
@@ -135,7 +138,7 @@ public class AiKnowledgeService {
 
     @Transactional
     public void articleChanged(long articleId) {
-        var source = db.sql("SELECT id, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
+        var source = db.sql("SELECT id, enabled FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=? FOR UPDATE")
                 .param(articleId).query((rs, n) -> new SourceState(rs.getLong("id"), null, rs.getBoolean("enabled"))).optional();
         if (source.isEmpty()) return;
         Article article = articles.findById(articleId).orElse(null);
@@ -161,6 +164,8 @@ public class AiKnowledgeService {
             )
             """).param(articleId).update();
         // Detach citations before chunk deletion (see revoke path note).
+        db.sql("UPDATE ai_messages m SET knowledge_invalidated=TRUE, knowledge_invalidated_at=COALESCE(knowledge_invalidated_at,now()) WHERE m.knowledge_dependent=TRUE AND m.id IN (SELECT ms.assistant_message_id FROM ai_message_sources ms JOIN ai_knowledge_sources s ON s.id=ms.knowledge_source_id WHERE s.source_type='ARTICLE' AND s.source_ref=?)")
+                .param(articleId).update();
         db.sql("UPDATE ai_message_sources ms SET chunk_id=NULL WHERE ms.knowledge_source_id IN (SELECT id FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?)")
                 .param(articleId).update();
         db.sql("DELETE FROM ai_document_chunks c USING ai_knowledge_sources s WHERE c.knowledge_source_id=s.id AND s.source_type='ARTICLE' AND s.source_ref=?")
@@ -290,7 +295,7 @@ public class AiKnowledgeService {
 
     public SearchResult openSource(long userId, UUID messageId, int citation) {
         return db.sql("""
-                SELECT m.conversation_id, cv.user_id, ms.source_type, ms.source_ref, ms.source_title, ms.heading_path,
+                SELECT m.conversation_id, cv.user_id, m.knowledge_invalidated, ms.source_type, ms.source_ref, ms.source_title, ms.heading_path,
                        ms.excerpt, ms.source_version, ms.knowledge_source_id, s.enabled, s.status, s.active_version,
                        a.id AS article_id, c.content, c.source_version AS chunk_version,
                        h.id AS bhxh_id, h.ma_tinh, h.ten_tinh, h.ma_xa, h.ten_xa, h.ma_cq, h.ten_cq
@@ -304,6 +309,8 @@ public class AiKnowledgeService {
                 """).param(messageId).param(citation).param(userId)
                 .query((rs, n) -> {
                     String type = rs.getString("source_type");
+                    if (rs.getBoolean("knowledge_invalidated"))
+                        throw new BusinessException(ErrorCode.NOT_FOUND, "Nguồn này đã được cập nhật hoặc thu hồi.");
                     if ("ARTICLE".equals(type) && (!rs.getBoolean("enabled") || !"READY".equals(rs.getString("status"))
                             || !rs.getString("source_version").equals(rs.getString("active_version"))
                             || rs.getLong("article_id") == 0 || !rs.getString("source_version").equals(rs.getString("chunk_version"))))
@@ -320,15 +327,20 @@ public class AiKnowledgeService {
 
     @Scheduled(fixedDelayString = "${app.ai.index-poll-ms:5000}")
     public void processNextJob() {
-        db.sql("DELETE FROM ai_knowledge_sources s WHERE s.source_type='ARTICLE' AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=s.source_ref)").update();
+        // Keep the source row as a tombstone. Deleting it would destroy the
+        // provenance relation and could make old assistant content visible.
+        db.sql("UPDATE ai_knowledge_sources s SET enabled=FALSE, active_version=NULL, status='REVOKED', last_error='SOURCE_DELETED', updated_at=now() WHERE s.source_type='ARTICLE' AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=s.source_ref) AND (s.enabled=TRUE OR s.status<>'REVOKED')").update();
         Job job = claimJob();
         if (job == null) return;
         try { process(job); }
         catch (Exception ex) {
-            db.sql("UPDATE ai_index_jobs j SET status=CASE WHEN EXISTS (SELECT 1 FROM ai_knowledge_sources s WHERE s.id=j.knowledge_source_id AND s.enabled=FALSE) THEN 'CANCELLED' ELSE 'FAILED' END, error_code='INDEX_FAILED', updated_at=now() WHERE j.id=?")
+            boolean stale = "STALE_VERSION".equals(ex.getMessage()) || isStale(job);
+            db.sql("UPDATE ai_index_jobs j SET status=?, error_code=?, updated_at=now() WHERE j.id=? AND j.status='PROCESSING'")
+                    .param(stale ? "CANCELLED" : "FAILED").param(stale ? "STALE_VERSION" : "INDEX_FAILED")
                     .param(job.id()).update();
-            db.sql("UPDATE ai_knowledge_sources SET status='FAILED', last_error='INDEX_FAILED', updated_at=now() WHERE id=? AND active_version IS NULL AND enabled=TRUE")
-                    .param(job.sourceId()).update();
+            db.sql("UPDATE ai_knowledge_sources SET status='FAILED', last_error='INDEX_FAILED', updated_at=now() WHERE id=? AND active_version IS NULL AND enabled=TRUE AND NOT EXISTS (SELECT 1 FROM ai_index_jobs j WHERE j.knowledge_source_id=? AND j.source_version<>? AND j.status IN ('PENDING','PROCESSING'))")
+                    .param(job.sourceId()).param(job.sourceId()).param(job.version())
+                    .update();
         }
     }
 
@@ -337,6 +349,11 @@ public class AiKnowledgeService {
             var row = db.sql("SELECT j.id, j.knowledge_source_id, s.source_ref AS article_id, j.source_version FROM ai_index_jobs j JOIN ai_knowledge_sources s ON s.id=j.knowledge_source_id WHERE (j.status IN ('PENDING','FAILED') OR (j.status='PROCESSING' AND j.updated_at < now() - interval '10 minutes')) AND j.attempts < 3 AND s.enabled=TRUE ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED")
                     .query((rs, n) -> new Job(rs.getLong("id"), rs.getLong("knowledge_source_id"), rs.getLong("article_id"), rs.getString("source_version"))).optional();
             if (row.isEmpty()) return null;
+            if (isStale(row.get())) {
+                db.sql("UPDATE ai_index_jobs SET status='CANCELLED', error_code='STALE_VERSION', updated_at=now() WHERE id=?")
+                        .param(row.get().id()).update();
+                return null;
+            }
             db.sql("UPDATE ai_index_jobs SET status='PROCESSING', attempts=attempts+1, updated_at=now() WHERE id=?").param(row.get().id()).update();
             db.sql("UPDATE ai_knowledge_sources SET status='PROCESSING', updated_at=now() WHERE id=?").param(row.get().sourceId()).update();
             return row.get();
@@ -369,7 +386,7 @@ public class AiKnowledgeService {
         transactions.executeWithoutResult(tx -> {
             Article latest = articles.findById(job.articleId()).orElseThrow();
             if (!job.version().equals(fingerprint(latest))) throw new IllegalStateException("STALE_VERSION");
-            Boolean enabled = db.sql("SELECT enabled FROM ai_knowledge_sources WHERE id=? FOR UPDATE")
+            Boolean enabled = db.sql("SELECT enabled FROM ai_knowledge_sources WHERE id=? AND active_version IS NULL FOR UPDATE")
                     .param(job.sourceId()).query(Boolean.class).optional().orElse(false);
             if (!enabled) throw new IllegalStateException("SOURCE_REVOKED");
             // Detach citations referencing this version's chunks before replacing them (V14 defense-in-depth).
@@ -394,7 +411,7 @@ public class AiKnowledgeService {
                 if (!keywordOnly) insert.param(vectorJson);
                 insert.update();
             }
-            int activated = db.sql("UPDATE ai_knowledge_sources SET title=?, active_version=?, status='READY', chunk_count=?, last_error=?, updated_at=now() WHERE id=? AND enabled=TRUE")
+            int activated = db.sql("UPDATE ai_knowledge_sources SET title=?, active_version=?, status='READY', chunk_count=?, last_error=?, updated_at=now() WHERE id=? AND enabled=TRUE AND active_version IS NULL")
                     .param(latest.getTitle()).param(job.version()).param(chunks.size()).param(keywordOnly ? "KEYWORD_FALLBACK" : null).param(job.sourceId()).update();
             if (activated == 0) throw new IllegalStateException("SOURCE_REVOKED");
             db.sql("UPDATE ai_index_jobs SET status='READY', error_code=NULL, updated_at=now() WHERE id=?").param(job.id()).update();
@@ -406,6 +423,15 @@ public class AiKnowledgeService {
         // version change, or first enable. A leftover READY job must never suppress re-indexing.
         db.sql("INSERT INTO ai_index_jobs(knowledge_source_id,source_version,status) VALUES (?,?,'PENDING') ON CONFLICT(knowledge_source_id,source_version) DO UPDATE SET status='PENDING', attempts=0, error_code=NULL, updated_at=now()")
                 .param(sourceId).param(version).update();
+    }
+
+    private boolean isStale(Job job) {
+        return articles.findById(job.articleId()).map(a -> !job.version().equals(fingerprint(a))).orElse(true);
+    }
+
+    private void invalidateMessagesForSource(long sourceId) {
+        db.sql("UPDATE ai_messages m SET knowledge_invalidated=TRUE, knowledge_invalidated_at=COALESCE(knowledge_invalidated_at,now()) WHERE m.knowledge_dependent=TRUE AND m.id IN (SELECT assistant_message_id FROM ai_message_sources WHERE knowledge_source_id=?)")
+                .param(sourceId).update();
     }
 
 

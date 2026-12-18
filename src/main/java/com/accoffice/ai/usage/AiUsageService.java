@@ -4,6 +4,7 @@ import com.accoffice.ai.config.AiProperties;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -86,6 +87,25 @@ public class AiUsageService {
                 value(q.get("chat_daily_limit"), properties.getDailyChatLimit()),
                 number(c.get("ocr_used")), number(c.get("ocr_reserved")),
                 value(q.get("ocr_daily_limit"), properties.getDailyOcrLimit()), day.toString());
+    }
+
+    @Scheduled(fixedDelayString = "${app.ai.reservation-recovery-ms:60000}")
+    @Transactional
+    public void recoverAbandonedReservations() {
+        db.sql("""
+            WITH stale AS (
+              UPDATE ai_usage_logs SET status='FAILED', error_code='INTERRUPTED', completed_at=now()
+              WHERE status='RESERVED' AND created_at < now() - make_interval(secs => ?)
+              RETURNING user_id, usage_day, action
+            ), grouped AS (
+              SELECT user_id, usage_day, count(*) FILTER (WHERE action='CHAT') AS chat_count,
+                     count(*) FILTER (WHERE action='OCR') AS ocr_count
+              FROM stale GROUP BY user_id, usage_day
+            )
+            UPDATE ai_usage_counters c SET chat_reserved=GREATEST(0,c.chat_reserved-g.chat_count),
+              ocr_reserved=GREATEST(0,c.ocr_reserved-g.ocr_count)
+            FROM grouped g WHERE c.user_id=g.user_id AND c.usage_day=g.usage_day
+            """).param(properties.getRequestTimeoutSeconds()+120).update();
     }
 
     private record FinishRow(String action, String status, LocalDate day) {}

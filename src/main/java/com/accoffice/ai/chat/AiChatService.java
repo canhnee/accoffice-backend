@@ -153,7 +153,7 @@ public class AiChatService {
         StringBuilder answer=new StringBuilder();
         AiGatewayClient.Stream stream=null; String model=null; long promptTokens=0, completionTokens=0;
         long responsePromptTokens=0, responseCompletionTokens=0; boolean totalsCombined=false;
-        AiCallBudget callBudget=usage.callBudget(userId,requestId);
+        AiCallBudget callBudget=AiCallBudget.forRequest(usage, userId,requestId);
         boolean streamSettled=false;
         boolean guarded=false;
         try {

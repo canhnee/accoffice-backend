@@ -129,19 +129,6 @@ public class AiUsageService {
         }
     }
 
-    public AiCallBudget callBudget(long userId,UUID requestId) {
-        return new AiCallBudget() {
-            @Override
-            public Reservation reserve(long estimatedInputTokens,long maxOutputTokens) {
-                return reserveModelCall(userId,requestId,estimatedInputTokens,maxOutputTokens);
-            }
-            @Override
-            public void reconcile(Reservation reservation,long promptTokens,long completionTokens,boolean usageKnown) {
-                reconcileModelCall(userId,requestId,reservation,promptTokens,completionTokens,usageKnown);
-            }
-        };
-    }
-
     @Transactional
     public void finish(long userId,UUID requestId,String result,String model,long prompt,long completion,String errorCode) {
         finish(userId,requestId,result,model,prompt,completion,errorCode,false);

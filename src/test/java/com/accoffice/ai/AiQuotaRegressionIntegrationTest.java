@@ -259,7 +259,7 @@ class AiQuotaRegressionIntegrationTest {
             AiGatewayClient gateway=new AiGatewayClient(properties,new ObjectMapper());
             BusinessException blocked=assertThrows(BusinessException.class,()->gateway.complete(
                     List.of("missing","fallback"),List.of(new AiGatewayClient.Message("user","synthetic")),
-                    200,0.0,usage.callBudget(account,requestId)));
+                    200,0.0,AiCallBudget.forRequest(usage, account,requestId)));
             assertEquals(ErrorCode.CHAT_TOKEN_LIMIT_REACHED,blocked.getErrorCode());
             assertEquals(1,requests.get(),"The fallback must not reach Gateway after its reservation is denied.");
             usage.finish(account,requestId,"FAILED",null,0,0,"CHAT_TOKEN_LIMIT_REACHED");
@@ -271,13 +271,30 @@ class AiQuotaRegressionIntegrationTest {
     }
 
     @Test
+    void concurrentGatewayCallsCannotReserveTheSameLastTokens() throws Exception {
+        long account = createUser("ai_quota_last_tokens", UserRole.USER);
+        quotaPolicy.updateUser(account, 10L, null, 2L, true, quotaPolicy.effective(account).version(),
+                true, false, true, true, adminId);
+        AiCallBudget[] budgets = new AiCallBudget[5];
+        for (int i = 0; i < budgets.length; i++) {
+            UUID id = UUID.randomUUID();
+            usage.reserve(account, id, null, "CHAT");
+            budgets[i] = AiCallBudget.forRequest(usage, account, id);
+        }
+        List<UpdateAttempt> attempts = race(budgets.length, i -> budgets[i].reserve(1, 1));
+        assertEquals(1, attempts.stream().filter(UpdateAttempt::success).count());
+        assertEquals(4, attempts.stream().filter(a -> "CHAT_TOKEN_LIMIT_REACHED".equals(a.error())).count());
+        assertEquals(2L, usage.usage(account).chatTokensReserved());
+    }
+
+    @Test
     void overReservationUsageIsRecordedAndBlocksTheNextModelCall() {
         long account=createUser("ai_quota_overage",UserRole.USER);
         AiQuotaPolicyService.Effective current=quotaPolicy.effective(account);
         quotaPolicy.updateUser(account,null,null,2L,true,current.version(),false,false,true,true,adminId);
         UUID requestId=UUID.randomUUID();
         usage.reserve(account,requestId,null,"CHAT");
-        AiCallBudget budget=usage.callBudget(account,requestId);
+        AiCallBudget budget=AiCallBudget.forRequest(usage, account,requestId);
         AiCallBudget.Reservation reservation=budget.reserve(1,1);
         budget.reconcile(reservation,5,0,true);
         usage.finish(account,requestId,"SUCCEEDED","mock",5,0,null);
@@ -288,7 +305,7 @@ class AiQuotaRegressionIntegrationTest {
                 .params(account,"%overage=3%").query(Long.class).single());
         UUID nextRequest=UUID.randomUUID();
         usage.reserve(account,nextRequest,null,"CHAT");
-        BusinessException blocked=assertThrows(BusinessException.class,()->usage.callBudget(account,nextRequest).reserve(1,1));
+        BusinessException blocked=assertThrows(BusinessException.class,()->AiCallBudget.forRequest(usage, account,nextRequest).reserve(1,1));
         assertEquals(ErrorCode.CHAT_TOKEN_LIMIT_REACHED,blocked.getErrorCode());
         usage.finish(account,nextRequest,"FAILED",null,0,0,blocked.getErrorCode().name());
     }

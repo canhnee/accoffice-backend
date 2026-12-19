@@ -22,6 +22,8 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -135,6 +137,26 @@ class AiQuotaRegressionIntegrationTest {
         assertEquals("QUOTA_VERSION_CONFLICT", conflict.getErrorCode().name());
         assertFalse(db.sql("SELECT EXISTS(SELECT 1 FROM ai_user_quotas WHERE user_id=?)")
                 .param(staleAccount).query(Boolean.class).single());
+    }
+
+    @Test
+    void concurrentRequestsForTheLastChatTurnWinOnceAndDuplicateRequestIsIdempotent() throws Exception {
+        long account = createUser("ai_quota_last_turn", UserRole.USER);
+        setChatOverride(account, 1L);
+        UUID[] requestIds = {UUID.randomUUID(), UUID.randomUUID()};
+
+        List<UpdateAttempt> attempts = race(2, index ->
+                usage.reserve(account, requestIds[index], null, "CHAT"));
+
+        assertEquals(1, attempts.stream().filter(UpdateAttempt::success).count());
+        UpdateAttempt rejected = attempts.stream().filter(attempt -> !attempt.success()).findFirst().orElseThrow();
+        assertEquals("CHAT_LIMIT_REACHED", rejected.error());
+        UUID winnerRequest = requestIds[attempts.stream().filter(UpdateAttempt::success).findFirst().orElseThrow().index()];
+        assertTrue(usage.reserve(account, winnerRequest, null, "CHAT").duplicate());
+        assertEquals(1L, counter(account, "chat_reserved"));
+        assertEquals(LocalDate.now(ZoneId.of("Asia/Ho_Chi_Minh")),
+                db.sql("SELECT usage_day FROM ai_usage_logs WHERE user_id=? AND request_id=?")
+                        .params(account, winnerRequest).query(LocalDate.class).single());
     }
 
     @Test

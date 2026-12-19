@@ -3,6 +3,7 @@ package com.accoffice.ai;
 import com.accoffice.ai.chat.AiChatService;
 import com.accoffice.ai.rag.AiKnowledgeService;
 import com.accoffice.ai.usage.AiUsageService;
+import com.accoffice.ai.usage.AiQuotaPolicyService;
 import com.accoffice.auth.model.User;
 import com.accoffice.auth.model.UserRole;
 import com.accoffice.auth.repository.UserRepository;
@@ -29,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.*;
         "BOOTSTRAP_ADMIN_PASSWORD=",
         // V13 requires pgvector; V15/V16 add immutable and transitive RAG provenance. Set
         // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:20}"
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:21}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -38,6 +39,7 @@ class AiCoreIntegrationTest {
     @Autowired JdbcClient db;
     @Autowired AiChatService chat;
     @Autowired AiUsageService usage;
+    @Autowired AiQuotaPolicyService quotaPolicy;
     @Autowired AiKnowledgeService knowledge;
     @Autowired ArticleRepository articles;
     private long userA;
@@ -87,6 +89,55 @@ class AiCoreIntegrationTest {
         var reservation = usage.reserve(userB, UUID.randomUUID(), null, "CHAT");
         assertFalse(reservation.duplicate());
         usage.finish(userB, reservation.requestId(), "FAILED", null, 0, 0, "TEST");
+    }
+
+    @Test void quotaPolicyDistinguishesNullZeroAndRejectsStaleVersion() {
+        var policy = quotaPolicy.policy();
+        var preview = quotaPolicy.preview(0, 0, null, Long.toString(policy.version()));
+        assertTrue(preview.chatAffected() >= 0);
+        var view = quotaPolicy.updateUser(userA, 0L, null, 0L, true, quotaPolicy.effective(userA).version(), true, true, true, true, adminId);
+        assertEquals(0L, view.chatLimit());
+        assertNull(view.ocrLimit());
+        assertEquals(0L, view.tokenLimit());
+        assertEquals("USER", view.sources().get("chatDailyLimit"));
+        assertEquals("USER", view.sources().get("chatDailyTokenLimit"));
+        assertThrows(BusinessException.class, () -> quotaPolicy.updateDefaults(2, 3, 10L, "stale", adminId));
+        var updated = quotaPolicy.updateDefaults(2, 3, null, Long.toString(policy.version()), adminId);
+        assertEquals(2L, updated.chatLimit());
+        assertNull(updated.tokenLimit());
+        assertEquals(policy.version() + 1, updated.version());
+    }
+
+    @Test void tokenReservationReconcilesActualUsageWithoutDoubleCounting() {
+        var view = quotaPolicy.updateUser(userA, null, null, 100L, true, quotaPolicy.effective(userA).version(), false, false, true, true, adminId);
+        UUID request = UUID.randomUUID();
+        var reservation = usage.reserve(userA, request, null, "CHAT");
+        var tokenReservation = usage.reserveModelCall(userA, request, 200, 10);
+        usage.reconcileModelCall(userA, request, tokenReservation, 10, 15, true);
+        usage.finish(userA, request, "SUCCEEDED", "mock", 10, 15, null);
+        var current = usage.usage(userA);
+        assertEquals(25L, current.chatTokensUsed());
+        assertEquals(0L, current.chatTokensReserved());
+        assertEquals(100L, current.chatTokensLimit());
+        assertTrue(view.enabled());
+        assertFalse(reservation.duplicate());
+    }
+
+    @Test void tokenBudgetBlocksBeforeGatewayAndOcrQuotaRemainsIndependent() {
+        quotaPolicy.updateUser(userA, 0L, 2L, 10L, true, quotaPolicy.effective(userA).version(), true, true, true, true, adminId);
+        UUID request = UUID.randomUUID();
+        assertThrows(BusinessException.class, () -> usage.reserve(userA, request, null, "CHAT"));
+
+        UUID ocrRequest = UUID.randomUUID();
+        var ocr = usage.reserve(userA, ocrRequest, null, "OCR");
+        assertFalse(ocr.duplicate());
+        usage.finish(userA, ocrRequest, "FAILED", null, 0, 0, "TEST");
+
+        quotaPolicy.updateUser(userB, null, null, 10L, true, quotaPolicy.effective(userB).version(), false, false, true, true, adminId);
+        UUID chatRequest = UUID.randomUUID();
+        usage.reserve(userB, chatRequest, null, "CHAT");
+        assertThrows(BusinessException.class, () -> usage.reserveModelCall(userB, chatRequest, 100, 10));
+        usage.finish(userB, chatRequest, "FAILED", null, 0, 0, "CHAT_TOKEN_LIMIT_REACHED");
     }
 
     // Bug 1: selectArticle must not throw HTTP 500 — missing enabled column in both SELECTs.

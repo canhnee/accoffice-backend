@@ -117,6 +117,7 @@ public class AiOcrService {
         AiUsageService.Reservation reservation = usage.reserve(userId, requestId, null, "OCR");
         if (reservation.duplicate()) throw new BusinessException(ErrorCode.CONFLICT, "Yêu cầu OCR này đã được tiếp nhận. Tạo lượt mới nếu bạn muốn phân tích lại.");
         try {
+            // OCR has its own request quota; it never consumes chat-token budget.
             var result = gateway.completeContent(properties.ocrModels(), content, 3000);
             Map<String, String> fields = parse(result.text());
             usage.finish(userId, requestId, "SUCCEEDED", result.model(), result.promptTokens(), result.completionTokens(), null);

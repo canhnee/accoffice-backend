@@ -18,6 +18,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import com.fasterxml.jackson.databind.JsonNode;
 
 @RestController
 @RequestMapping("/api/admin/ai")
@@ -27,16 +28,25 @@ public class AdminAiController {
     private final AiKnowledgeService knowledge;
     private final AiProperties properties;
     private final JdbcClient db;
+    private final com.accoffice.ai.usage.AiQuotaPolicyService quotaPolicy;
+    private final com.accoffice.ai.usage.AiUsageService usageService;
 
-    public AdminAiController(AiGatewayClient gateway, AiKnowledgeService knowledge, AiProperties properties, JdbcClient db) {
-        this.gateway=gateway; this.knowledge=knowledge; this.properties=properties; this.db=db;
+    public AdminAiController(AiGatewayClient gateway, AiKnowledgeService knowledge, AiProperties properties, JdbcClient db,
+                             com.accoffice.ai.usage.AiQuotaPolicyService quotaPolicy, com.accoffice.ai.usage.AiUsageService usageService) {
+        this.gateway=gateway; this.knowledge=knowledge; this.properties=properties; this.db=db; this.quotaPolicy=quotaPolicy; this.usageService=usageService;
     }
 
     public record Overview(AiGatewayClient.Health gateway, long requests, long succeeded,
                            long failed, long promptTokens, long completionTokens) {}
-    public record QuotaUpdate(Long chatDailyLimit, Long ocrDailyLimit, Boolean enabled) {}
-    public record QuotaView(long userId, boolean enabled, Long chatDailyLimit, Long ocrDailyLimit,
-                            long effectiveChatDailyLimit, long effectiveOcrDailyLimit) {}
+    public record QuotaUpdate(Long chatDailyLimit, Long ocrDailyLimit, Long chatDailyTokenLimit, Boolean enabled, String version) {}
+    public record QuotaView(long userId, boolean enabled, Long chatDailyLimit, Long ocrDailyLimit, Long chatDailyTokenLimit,
+                            Long effectiveChatDailyLimit, Long effectiveOcrDailyLimit, Long effectiveChatDailyTokenLimit,
+                            java.util.Map<String, String> sources, String version, com.accoffice.ai.usage.AiUsageService.Usage usage) {}
+
+    public record DefaultsView(long chatDailyLimit, long ocrDailyLimit, Long chatDailyTokenLimit, String version,
+                               java.util.Map<String, String> sources) {}
+    public record DefaultsPreview(Affected affected) {}
+    public record Affected(long chatDailyLimit, long ocrDailyLimit, long chatDailyTokenLimit) {}
     public record UsageStat(long userId, String action, String status, String model, long requests,
                             long promptTokens, long completionTokens, LocalDate day) {}
 
@@ -94,29 +104,54 @@ public class AdminAiController {
     }
 
     @PutMapping("/quotas/{userId}")
-    public ApiResponse<Void> quota(@PathVariable long userId, @RequestBody QuotaUpdate input,
+    public ApiResponse<QuotaView> quota(@PathVariable long userId, @RequestBody JsonNode input,
                                    @org.springframework.security.core.annotation.AuthenticationPrincipal com.accoffice.common.security.UserPrincipal actor) {
-        if (input.chatDailyLimit() != null && (input.chatDailyLimit() < 0 || input.chatDailyLimit() > 100_000)
-                || input.ocrDailyLimit() != null && (input.ocrDailyLimit() < 0 || input.ocrDailyLimit() > 10_000))
-            throw new BusinessException(ErrorCode.INVALID_INPUT, "Hạn mức phải nằm trong khoảng cho phép.");
-        db.sql("INSERT INTO ai_user_quotas(user_id,chat_daily_limit,ocr_daily_limit,enabled,updated_by) VALUES (?,?,?,COALESCE(?,TRUE),?) ON CONFLICT(user_id) DO UPDATE SET chat_daily_limit=EXCLUDED.chat_daily_limit, ocr_daily_limit=EXCLUDED.ocr_daily_limit, enabled=COALESCE(?,ai_user_quotas.enabled), updated_by=?, updated_at=now()")
-                .param(userId).param(input.chatDailyLimit()).param(input.ocrDailyLimit()).param(input.enabled()).param(actor.id())
-                .param(input.enabled()).param(actor.id()).update();
-        return ApiResponse.success(null);
+        var view=quotaPolicy.updateUser(userId, longValue(input,"chatDailyLimit"), longValue(input,"ocrDailyLimit"),
+                longValue(input,"chatDailyTokenLimit"), input.has("enabled") ? boolValue(input,"enabled") : null,
+                textValue(input,"version"), input.has("chatDailyLimit"), input.has("ocrDailyLimit"),
+                input.has("chatDailyTokenLimit"), input.has("enabled"), actor.id());
+        return ApiResponse.success(toView(userId, view));
     }
 
     @GetMapping("/quotas/{userId}")
     public ApiResponse<QuotaView> quota(@PathVariable long userId) {
-        QuotaRow row=db.sql("SELECT enabled,chat_daily_limit,ocr_daily_limit FROM ai_user_quotas WHERE user_id=?")
-                .param(userId).query((rs,n)->new QuotaRow(rs.getBoolean("enabled"),
-                        rs.getObject("chat_daily_limit", Long.class),rs.getObject("ocr_daily_limit", Long.class)))
-                .optional().orElse(null);
-        Long chat=row==null?null:row.chatLimit(), ocr=row==null?null:row.ocrLimit();
-        return ApiResponse.success(new QuotaView(userId,row==null||row.enabled(),chat,ocr,
-                chat==null?properties.getDailyChatLimit():chat,ocr==null?properties.getDailyOcrLimit():ocr));
+        return ApiResponse.success(toView(userId, quotaPolicy.effective(userId)));
     }
 
-    private record QuotaRow(boolean enabled, Long chatLimit, Long ocrLimit) {}
+    @GetMapping("/quotas/defaults")
+    public ApiResponse<DefaultsView> defaults() {
+        var p=quotaPolicy.policy();
+        return ApiResponse.success(new DefaultsView(p.chatLimit(),p.ocrLimit(),p.tokenLimit(),Long.toString(p.version()),
+                Map.of("chatDailyLimit",p.chatSource(),"ocrDailyLimit",p.ocrSource(),"chatDailyTokenLimit",p.tokenSource())));
+    }
+
+    @PostMapping("/quotas/defaults/preview")
+    public ApiResponse<DefaultsPreview> preview(@RequestBody JsonNode input) {
+        requireDefaults(input);
+        var c=quotaPolicy.preview(longValue(input,"chatDailyLimit"),longValue(input,"ocrDailyLimit"),longValue(input,"chatDailyTokenLimit"),textValue(input,"version"));
+        return ApiResponse.success(new DefaultsPreview(new Affected(c.chatAffected(),c.ocrAffected(),c.tokenAffected())));
+    }
+
+    @PutMapping("/quotas/defaults")
+    public ApiResponse<DefaultsView> updateDefaults(@RequestBody JsonNode input,
+            @AuthenticationPrincipal com.accoffice.common.security.UserPrincipal actor) {
+        requireDefaults(input);
+        var p=quotaPolicy.updateDefaults(longValue(input,"chatDailyLimit"),longValue(input,"ocrDailyLimit"),longValue(input,"chatDailyTokenLimit"),textValue(input,"version"),actor.id());
+        return ApiResponse.success(new DefaultsView(p.chatLimit(),p.ocrLimit(),p.tokenLimit(),Long.toString(p.version()),
+                Map.of("chatDailyLimit",p.chatSource(),"ocrDailyLimit",p.ocrSource(),"chatDailyTokenLimit",p.tokenSource())));
+    }
+
+    private QuotaView toView(long userId, com.accoffice.ai.usage.AiQuotaPolicyService.Effective q) {
+        return new QuotaView(userId,q.enabled(),q.chatLimit(),q.ocrLimit(),q.tokenLimit(),q.effectiveChatLimit(),q.effectiveOcrLimit(),q.effectiveTokenLimit(),q.sources(),q.version(),usageService.usage(userId));
+    }
+    private static void requireDefaults(JsonNode n) {
+        if (!n.has("chatDailyLimit") || !n.has("ocrDailyLimit") || !n.has("chatDailyTokenLimit") || !n.has("version"))
+            throw new BusinessException(ErrorCode.INVALID_INPUT,"Cần đủ ba hạn mức và version.");
+    }
+    private static Long longValue(JsonNode n,String name) { if(!n.has(name)||n.get(name).isNull()) return null; if(!n.get(name).canConvertToLong()) throw new BusinessException(ErrorCode.INVALID_INPUT,name+" không hợp lệ."); return n.get(name).longValue(); }
+    private static Boolean boolValue(JsonNode n,String name) { if(!n.get(name).isBoolean()) throw new BusinessException(ErrorCode.INVALID_INPUT,name+" không hợp lệ."); return n.get(name).booleanValue(); }
+    private static String textValue(JsonNode n,String name) { return n.has(name)&&!n.get(name).isNull()&&n.get(name).isTextual()?n.get(name).textValue():null; }
+
     private static long num(Map<String, Object> row, String key) { Object value = row.get(key); return value instanceof Number n ? n.longValue() : 0; }
     private static Long nullableNum(Object value) { return value instanceof Number n ? n.longValue() : null; }
 }

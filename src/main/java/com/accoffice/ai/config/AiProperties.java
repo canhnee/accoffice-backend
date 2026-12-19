@@ -25,6 +25,7 @@ public class AiProperties {
     private int maxRetries = 2;
     private int dailyChatLimit = 100;
     private int dailyOcrLimit = 25;
+    private Long dailyChatTokenLimit;
     private int maxUploadSizeMb = 20;
     private int maxPdfPages = 10;
     private int maxChatCharacters = 4_000;
@@ -56,10 +57,12 @@ public class AiProperties {
     public void setRequestTimeoutSeconds(int value) { requestTimeoutSeconds = value; }
     public int getMaxRetries() { return bounded(maxRetries, 0, 3, 2); }
     public void setMaxRetries(int value) { maxRetries = value; }
-    public int getDailyChatLimit() { return bounded(dailyChatLimit, 1, 100_000, 100); }
+    public int getDailyChatLimit() { return bounded(dailyChatLimit, 0, 100_000, 100); }
     public void setDailyChatLimit(int value) { dailyChatLimit = value; }
-    public int getDailyOcrLimit() { return bounded(dailyOcrLimit, 1, 10_000, 25); }
+    public int getDailyOcrLimit() { return bounded(dailyOcrLimit, 0, 10_000, 25); }
     public void setDailyOcrLimit(int value) { dailyOcrLimit = value; }
+    public Long getDailyChatTokenLimit() { return dailyChatTokenLimit; }
+    public void setDailyChatTokenLimit(Long value) { dailyChatTokenLimit = value == null || value >= 0 ? value : null; }
     public int getMaxUploadSizeMb() { return bounded(maxUploadSizeMb, 1, 100, 20); }
     public void setMaxUploadSizeMb(int value) { maxUploadSizeMb = value; }
     public int getMaxPdfPages() { return bounded(maxPdfPages, 1, 30, 10); }

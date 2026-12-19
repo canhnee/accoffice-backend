@@ -63,6 +63,7 @@ app:
     max-retries: ${AI_MAX_RETRIES:2}
     daily-chat-limit: ${AI_DAILY_CHAT_LIMIT:100}
     daily-ocr-limit: ${AI_DAILY_OCR_LIMIT:25}
+    daily-chat-token-limit: ${AI_DAILY_CHAT_TOKEN_LIMIT:}
     max-upload-size-mb: ${AI_MAX_UPLOAD_SIZE_MB:20}
     max-pdf-pages: ${AI_MAX_PDF_PAGES:10}
     max-chat-characters: ${AI_MAX_CHAT_CHARACTERS:4000}

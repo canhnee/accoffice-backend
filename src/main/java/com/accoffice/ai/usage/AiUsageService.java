@@ -75,7 +75,7 @@ public class AiUsageService {
         boolean chat="CHAT".equals(reservation.action()); String reserved=chat?"chat_reserved":"ocr_reserved", used=chat?"chat_used":"ocr_used";
         boolean billable="SUCCEEDED".equals(result)||("STOPPED".equals(result)&&completion>0);
         db.sql("UPDATE ai_usage_counters SET "+reserved+"=GREATEST(0,"+reserved+"-1),"+used+"="+used+"+? WHERE user_id=? AND usage_day=?").param(billable?1:0).param(userId).param(reservation.day()).update();
-        db.sql("UPDATE ai_usage_logs SET status=?,model=?,prompt_tokens=GREATEST(prompt_tokens,?),completion_tokens=GREATEST(completion_tokens,?),error_code=?,completed_at=now() WHERE user_id=? AND request_id=? AND status='RESERVED'").param(result).param(safeModel(model)).param(Math.max(0,prompt)).param(Math.max(0,completion)).param(safeError(errorCode)).param(userId).param(requestId).update();
+        db.sql("UPDATE ai_usage_logs SET status=?,model=?,prompt_tokens=GREATEST(prompt_tokens,?),completion_tokens=GREATEST(completion_tokens,?),error_code=?,token_reconciliation_pending=(token_reserved>0),completed_at=now() WHERE user_id=? AND request_id=? AND status='RESERVED'").param(result).param(safeModel(model)).param(Math.max(0,prompt)).param(Math.max(0,completion)).param(safeError(errorCode)).param(userId).param(requestId).update();
     }
 
     public Usage usage(long userId) {
@@ -89,7 +89,15 @@ public class AiUsageService {
       WITH stale AS (UPDATE ai_usage_logs SET status='FAILED',error_code='INTERRUPTED',completed_at=now() WHERE status='RESERVED' AND created_at<now()-(? * interval '1 second') RETURNING user_id,usage_day,action,token_reserved), grouped AS
       (SELECT user_id,usage_day,count(*) FILTER(WHERE action='CHAT') chat_count,count(*) FILTER(WHERE action='OCR') ocr_count,COALESCE(sum(token_reserved),0) token_count FROM stale GROUP BY user_id,usage_day)
       UPDATE ai_usage_counters c SET chat_reserved=GREATEST(0,c.chat_reserved-g.chat_count),ocr_reserved=GREATEST(0,c.ocr_reserved-g.ocr_count),chat_tokens_reserved=GREATEST(0,c.chat_tokens_reserved-g.token_count) FROM grouped g WHERE c.user_id=g.user_id AND c.usage_day=g.usage_day
-      """).param(properties.getRequestTimeoutSeconds()+120).update();}
+      """).param(properties.getRequestTimeoutSeconds()+120).update();
+        db.sql("""
+          WITH candidates AS (SELECT id,user_id,usage_day,token_reserved FROM ai_usage_logs
+            WHERE token_reconciliation_pending AND completed_at<now()-(? * interval '1 second')),
+          stale AS (UPDATE ai_usage_logs l SET token_reconciliation_pending=FALSE,token_reserved=0
+            FROM candidates c WHERE l.id=c.id RETURNING c.user_id,c.usage_day,c.token_reserved)
+          UPDATE ai_usage_counters c SET chat_tokens_reserved=GREATEST(0,c.chat_tokens_reserved-s.token_reserved)
+          FROM stale s WHERE c.user_id=s.user_id AND c.usage_day=s.usage_day
+          """).param(properties.getRequestTimeoutSeconds()+120).update();}
 
     private CounterRow counter(long userId,LocalDate day,boolean lock){String suffix=lock?" FOR UPDATE":"";return db.sql("SELECT chat_used,chat_reserved,ocr_used,ocr_reserved,chat_tokens_used,chat_tokens_reserved FROM ai_usage_counters WHERE user_id=? AND usage_day?".replace("usage_day?","usage_day=?")+suffix).param(userId).param(day).query((rs,n)->new CounterRow(rs.getLong("chat_used"),rs.getLong("chat_reserved"),rs.getLong("ocr_used"),rs.getLong("ocr_reserved"),rs.getLong("chat_tokens_used"),rs.getLong("chat_tokens_reserved"))).optional().orElse(new CounterRow(0,0,0,0,0,0));}
     private record FinishRow(String action,String status,LocalDate day){}

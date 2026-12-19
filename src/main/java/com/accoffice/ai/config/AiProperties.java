@@ -62,7 +62,9 @@ public class AiProperties {
     public int getDailyOcrLimit() { return bounded(dailyOcrLimit, 0, 10_000, 25); }
     public void setDailyOcrLimit(int value) { dailyOcrLimit = value; }
     public Long getDailyChatTokenLimit() { return dailyChatTokenLimit; }
-    public void setDailyChatTokenLimit(Long value) { dailyChatTokenLimit = value == null || value >= 0 ? value : null; }
+    public void setDailyChatTokenLimit(Long value) {
+        dailyChatTokenLimit = value == null || value >= 0 && value <= 9_007_199_254_740_991L ? value : null;
+    }
     public int getMaxUploadSizeMb() { return bounded(maxUploadSizeMb, 1, 100, 20); }
     public void setMaxUploadSizeMb(int value) { maxUploadSizeMb = value; }
     public int getMaxPdfPages() { return bounded(maxPdfPages, 1, 30, 10); }

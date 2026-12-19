@@ -112,7 +112,7 @@ class AiCoreIntegrationTest {
         var view = quotaPolicy.updateUser(userA, null, null, 100L, true, quotaPolicy.effective(userA).version(), false, false, true, true, adminId);
         UUID request = UUID.randomUUID();
         var reservation = usage.reserve(userA, request, null, "CHAT");
-        var tokenReservation = usage.reserveModelCall(userA, request, 200, 10);
+        var tokenReservation = usage.reserveModelCall(userA, request, 10, 20);
         usage.reconcileModelCall(userA, request, tokenReservation, 10, 15, true);
         usage.finish(userA, request, "SUCCEEDED", "mock", 10, 15, null);
         var current = usage.usage(userA);

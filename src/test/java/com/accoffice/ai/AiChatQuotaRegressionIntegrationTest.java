@@ -1,0 +1,233 @@
+package com.accoffice.ai;
+
+import com.accoffice.ai.chat.AiChatService;
+import com.accoffice.ai.usage.AiUsageService;
+import com.accoffice.auth.model.User;
+import com.accoffice.auth.model.UserRole;
+import com.accoffice.auth.repository.UserRepository;
+import com.accoffice.common.security.JwtTokenProvider;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT,properties={
+        "spring.datasource.url=${TEST_DB_URL}",
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:22}",
+        "server.address=127.0.0.1",
+        "BOOTSTRAP_ADMIN_PASSWORD=",
+        "app.jwt.secret=accoffice-local-ai-quota-regression-test-signing-key",
+        "app.ai.chat-model=mock-stream",
+        "app.ai.request-timeout-seconds=5",
+        "app.ai.max-retries=0",
+        "app.ai.rag-enabled=false"
+})
+@EnabledIfEnvironmentVariable(named="TEST_DB_URL",matches="jdbc:postgresql://.+/\\w+_test")
+class AiChatQuotaRegressionIntegrationTest {
+    private static final AtomicInteger GATEWAY_REQUESTS=new AtomicInteger();
+    private static volatile StreamScenario scenario;
+    private static final HttpServer gatewayServer=startMockGateway();
+
+    @Autowired UserRepository users;
+    @Autowired JdbcClient db;
+    @Autowired AiChatService chat;
+    @Autowired AiUsageService usage;
+    @Autowired JwtTokenProvider tokens;
+    @Autowired ObjectMapper mapper;
+    @LocalServerPort int port;
+
+    private long userId;
+    private UUID requestId;
+
+    @DynamicPropertySource
+    static void gatewayProperties(DynamicPropertyRegistry registry) {
+        registry.add("app.ai.base-url",()->"http://127.0.0.1:"+gatewayServer.getAddress().getPort());
+        registry.add("app.ai.api-key",()->"local-test-only");
+    }
+
+    @AfterAll
+    static void stopMockGateway() {
+        gatewayServer.stop(0);
+    }
+
+    @AfterEach
+    void cleanUp() {
+        StreamScenario active=scenario;
+        if(active!=null)active.allowUsage.countDown();
+        if(userId!=0)db.sql("DELETE FROM users WHERE id=?").param(userId).update();
+        userId=0;
+        scenario=null;
+    }
+
+    @Test
+    void stopAfterClientReceivesDeltaConsumesOneTurnEvenWhenUsageIsDelayed() throws Exception {
+        StreamScenario active=new StreamScenario(true);
+        scenario=active;
+        TestSession session=createSession();
+        requestId=UUID.randomUUID();
+
+        try(InputStream response=openChat(session)) {
+            BufferedReader reader=new BufferedReader(new InputStreamReader(response,StandardCharsets.UTF_8));
+            assertTrue(active.deltaSent.await(10,TimeUnit.SECONDS),"Mock Gateway did not send its first delta.");
+            boolean sawDelta=false;
+            String line;
+            while((line=reader.readLine())!=null) {
+                if(line.startsWith("event:delta")) {
+                    sawDelta=true;
+                    assertTrue(reader.readLine().contains("HELIX"));
+                    break;
+                }
+            }
+            assertTrue(sawDelta,"The client must receive HELIX before stop is requested.");
+            HttpResponse<String> stopped=stopChat(session);
+            assertEquals(200,stopped.statusCode());
+            chat.stop(userId,requestId);
+            active.allowUsage.countDown();
+            awaitStatus("STOPPED");
+        }
+
+        assertEquals(1L,usage.usage(userId).chatUsed());
+        assertEquals(0L,usage.usage(userId).chatReserved());
+        assertTrue(usage.usage(userId).tokenReconciliationPending());
+        assertEquals(1,GATEWAY_REQUESTS.get());
+    }
+
+    @Test
+    void stopBeforeFirstDeltaRefundsTurnAndRepeatedStopDoesNotDoubleFinalize() throws Exception {
+        StreamScenario active=new StreamScenario(false);
+        scenario=active;
+        TestSession session=createSession();
+        requestId=UUID.randomUUID();
+
+        try(InputStream response=openChat(session)) {
+            assertTrue(active.requestStarted.await(10,TimeUnit.SECONDS),"Mock Gateway did not receive the request.");
+            assertEquals(200,stopChat(session).statusCode());
+            chat.stop(userId,requestId);
+            chat.stop(userId,requestId);
+            active.allowUsage.countDown();
+            awaitStatus("STOPPED");
+        }
+
+        assertEquals(0L,usage.usage(userId).chatUsed());
+        assertEquals(0L,usage.usage(userId).chatReserved());
+        assertEquals(1,GATEWAY_REQUESTS.get());
+    }
+
+    private InputStream openChat(TestSession session) throws Exception {
+        var conversation=chat.create(userId);
+        var input=new AiChatService.Send(conversation.id(),requestId,"Giải thích quy trình kế toán",false,AiChatService.Mode.GENERAL);
+        HttpRequest request=HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/api/ai/chat/stream"))
+                .header("Authorization","Bearer "+session.accessToken())
+                .header("Content-Type","application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(input)))
+                .build();
+        HttpResponse<InputStream> response=HttpClient.newHttpClient().send(request,HttpResponse.BodyHandlers.ofInputStream());
+        assertEquals(200,response.statusCode());
+        return response.body();
+    }
+
+    private HttpResponse<String> stopChat(TestSession session) throws Exception {
+        HttpRequest request=HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/api/ai/chat/stop?requestId="+requestId))
+                .header("Authorization","Bearer "+session.accessToken())
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        return HttpClient.newHttpClient().send(request,HttpResponse.BodyHandlers.ofString());
+    }
+
+    private TestSession createSession() {
+        GATEWAY_REQUESTS.set(0);
+        User user=new User();
+        user.setUsername("ai_chat_quota_"+UUID.randomUUID().toString().substring(0,8));
+        user.setEmail(user.getUsername()+"@example.org");
+        user.setPasswordHash("test-only-hash");
+        user.setRole(UserRole.USER);
+        user.setFullName("AI quota SSE test");
+        User saved=users.saveAndFlush(user);
+        userId=saved.getId();
+        return new TestSession(tokens.generateToken(saved));
+    }
+
+    private void awaitStatus(String expected) throws InterruptedException {
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+        while(System.nanoTime()<deadline) {
+            String status=db.sql("SELECT status FROM ai_usage_logs WHERE user_id=? AND request_id=?")
+                    .params(userId,requestId).query(String.class).optional().orElse(null);
+            if(expected.equals(status))return;
+            Thread.sleep(25);
+        }
+        fail("AI usage request did not reach "+expected);
+    }
+
+    private static HttpServer startMockGateway() {
+        try {
+            HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+            server.createContext("/v1/chat/completions",exchange->{
+                GATEWAY_REQUESTS.incrementAndGet();
+                StreamScenario active=scenario;
+                if(active==null) {
+                    byte[] error="{\"error\":{\"message\":\"No active test scenario\"}}".getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(503,error.length);
+                    exchange.getResponseBody().write(error);
+                    exchange.close();
+                    return;
+                }
+                exchange.getResponseHeaders().set("Content-Type","text/event-stream; charset=utf-8");
+                exchange.sendResponseHeaders(200,0);
+                active.requestStarted.countDown();
+                try(var output=exchange.getResponseBody()) {
+                    if(active.sendDelta) {
+                        output.write("data: {\"choices\":[{\"delta\":{\"content\":\"HELIX\"}}]}\n\n".getBytes(StandardCharsets.UTF_8));
+                        output.flush();
+                        active.deltaSent.countDown();
+                    }
+                    active.allowUsage.await(15,TimeUnit.SECONDS);
+                    output.write("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n".getBytes(StandardCharsets.UTF_8));
+                    output.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+                    output.flush();
+                } catch(Exception ignored) {
+                    // Closing the server-side stream is expected after the stop request.
+                } finally {
+                    exchange.close();
+                }
+            });
+            server.start();
+            return server;
+        } catch(Exception error) {
+            throw new ExceptionInInitializerError(error);
+        }
+    }
+
+    private record TestSession(String accessToken) {}
+
+    private static final class StreamScenario {
+        final boolean sendDelta;
+        final CountDownLatch requestStarted=new CountDownLatch(1);
+        final CountDownLatch deltaSent=new CountDownLatch(1);
+        final CountDownLatch allowUsage=new CountDownLatch(1);
+        StreamScenario(boolean sendDelta) { this.sendDelta=sendDelta; }
+    }
+}

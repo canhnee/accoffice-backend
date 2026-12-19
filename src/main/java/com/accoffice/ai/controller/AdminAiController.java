@@ -3,6 +3,7 @@ package com.accoffice.ai.controller;
 import com.accoffice.ai.config.AiProperties;
 import com.accoffice.ai.gateway.AiGatewayClient;
 import com.accoffice.ai.rag.AiKnowledgeService;
+import com.accoffice.ai.usage.AiQuotaPolicyService;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.exception.BusinessException;
 import com.accoffice.common.exception.ErrorCode;
@@ -106,9 +107,10 @@ public class AdminAiController {
     @PutMapping("/quotas/{userId}")
     public ApiResponse<QuotaView> quota(@PathVariable long userId, @RequestBody JsonNode input,
                                    @org.springframework.security.core.annotation.AuthenticationPrincipal com.accoffice.common.security.UserPrincipal actor) {
-        var view=quotaPolicy.updateUser(userId, longValue(input,"chatDailyLimit"), longValue(input,"ocrDailyLimit"),
-                longValue(input,"chatDailyTokenLimit"), input.has("enabled") ? boolValue(input,"enabled") : null,
-                textValue(input,"version"), input.has("chatDailyLimit"), input.has("ocrDailyLimit"),
+        requireAccountQuota(input);
+        var view=quotaPolicy.updateUser(userId, nullableInteger(input,"chatDailyLimit",100_000), nullableInteger(input,"ocrDailyLimit",10_000),
+                input.has("chatDailyTokenLimit") ? nullableInteger(input,"chatDailyTokenLimit",AiQuotaPolicyService.MAX_SAFE_INTEGER) : null,
+                boolValue(input,"enabled"), requiredVersion(input), true, true,
                 input.has("chatDailyTokenLimit"), input.has("enabled"), actor.id());
         return ApiResponse.success(toView(userId, view));
     }
@@ -127,16 +129,16 @@ public class AdminAiController {
 
     @PostMapping("/quotas/defaults/preview")
     public ApiResponse<DefaultsPreview> preview(@RequestBody JsonNode input) {
-        requireDefaults(input);
-        var c=quotaPolicy.preview(longValue(input,"chatDailyLimit"),longValue(input,"ocrDailyLimit"),longValue(input,"chatDailyTokenLimit"),textValue(input,"version"));
+        DefaultsRequest request=defaultsRequest(input);
+        var c=quotaPolicy.preview(request.chat(),request.ocr(),request.token(),request.version());
         return ApiResponse.success(new DefaultsPreview(new Affected(c.chatAffected(),c.ocrAffected(),c.tokenAffected())));
     }
 
     @PutMapping("/quotas/defaults")
     public ApiResponse<DefaultsView> updateDefaults(@RequestBody JsonNode input,
             @AuthenticationPrincipal com.accoffice.common.security.UserPrincipal actor) {
-        requireDefaults(input);
-        var p=quotaPolicy.updateDefaults(longValue(input,"chatDailyLimit"),longValue(input,"ocrDailyLimit"),longValue(input,"chatDailyTokenLimit"),textValue(input,"version"),actor.id());
+        DefaultsRequest request=defaultsRequest(input);
+        var p=quotaPolicy.updateDefaults(request.chat(),request.ocr(),request.token(),request.version(),actor.id());
         return ApiResponse.success(new DefaultsView(p.chatLimit(),p.ocrLimit(),p.tokenLimit(),Long.toString(p.version()),
                 Map.of("chatDailyLimit",p.chatSource(),"ocrDailyLimit",p.ocrSource(),"chatDailyTokenLimit",p.tokenSource())));
     }
@@ -144,13 +146,56 @@ public class AdminAiController {
     private QuotaView toView(long userId, com.accoffice.ai.usage.AiQuotaPolicyService.Effective q) {
         return new QuotaView(userId,q.enabled(),q.chatLimit(),q.ocrLimit(),q.tokenLimit(),q.effectiveChatLimit(),q.effectiveOcrLimit(),q.effectiveTokenLimit(),q.sources(),q.version(),usageService.usage(userId));
     }
-    private static void requireDefaults(JsonNode n) {
-        if (!n.has("chatDailyLimit") || !n.has("ocrDailyLimit") || !n.has("chatDailyTokenLimit") || !n.has("version"))
-            throw new BusinessException(ErrorCode.INVALID_INPUT,"Cần đủ ba hạn mức và version.");
+    private static DefaultsRequest defaultsRequest(JsonNode input) {
+        requireObject(input);
+        long chat=requiredInteger(input,"chatDailyLimit",100_000);
+        long ocr=requiredInteger(input,"ocrDailyLimit",10_000);
+        Long token=nullableInteger(input,"chatDailyTokenLimit",AiQuotaPolicyService.MAX_SAFE_INTEGER);
+        return new DefaultsRequest(chat,ocr,token,requiredVersion(input));
     }
-    private static Long longValue(JsonNode n,String name) { if(!n.has(name)||n.get(name).isNull()) return null; if(!n.get(name).canConvertToLong()) throw new BusinessException(ErrorCode.INVALID_INPUT,name+" không hợp lệ."); return n.get(name).longValue(); }
-    private static Boolean boolValue(JsonNode n,String name) { if(!n.get(name).isBoolean()) throw new BusinessException(ErrorCode.INVALID_INPUT,name+" không hợp lệ."); return n.get(name).booleanValue(); }
-    private static String textValue(JsonNode n,String name) { return n.has(name)&&!n.get(name).isNull()&&n.get(name).isTextual()?n.get(name).textValue():null; }
+    private static void requireAccountQuota(JsonNode input) {
+        requireObject(input);
+        nullableInteger(input,"chatDailyLimit",100_000);
+        nullableInteger(input,"ocrDailyLimit",10_000);
+        if (!input.has("chatDailyLimit") || !input.has("ocrDailyLimit") || !input.has("enabled"))
+            throw invalidInput("Cần chatDailyLimit, ocrDailyLimit và enabled.");
+        if (input.has("chatDailyTokenLimit"))
+            nullableInteger(input,"chatDailyTokenLimit",AiQuotaPolicyService.MAX_SAFE_INTEGER);
+        boolValue(input,"enabled");
+        requiredVersion(input);
+    }
+    private static void requireObject(JsonNode input) {
+        if (input == null || !input.isObject()) throw invalidInput("Dữ liệu hạn mức AI không hợp lệ.");
+    }
+    private static long requiredInteger(JsonNode input,String name,long max) {
+        if (!input.has(name) || input.get(name).isNull()) throw invalidInput(name+" là bắt buộc và phải là số nguyên.");
+        return integerValue(input.get(name),name,max);
+    }
+    private static Long nullableInteger(JsonNode input,String name,long max) {
+        if (!input.has(name)) throw invalidInput(name+" là bắt buộc.");
+        JsonNode value=input.get(name);
+        return value.isNull()?null:integerValue(value,name,max);
+    }
+    private static long integerValue(JsonNode value,String name,long max) {
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) throw invalidInput(name+" phải là số nguyên JSON hợp lệ.");
+        long number=value.longValue();
+        if (number<0 || number>max) throw invalidInput(name+" không nằm trong khoảng cho phép.");
+        return number;
+    }
+    private static Boolean boolValue(JsonNode input,String name) {
+        if (!input.has(name) || !input.get(name).isBoolean()) throw invalidInput(name+" phải là true hoặc false.");
+        return input.get(name).booleanValue();
+    }
+    private static String requiredVersion(JsonNode input) {
+        JsonNode version=input.get("version");
+        if (version==null || !version.isTextual() || version.textValue().isBlank())
+            throw invalidInput("version là bắt buộc.");
+        return version.textValue();
+    }
+    private static BusinessException invalidInput(String message) {
+        return new BusinessException(ErrorCode.INVALID_INPUT,message);
+    }
+    private record DefaultsRequest(long chat,long ocr,Long token,String version) {}
 
     private static long num(Map<String, Object> row, String key) { Object value = row.get(key); return value instanceof Number n ? n.longValue() : 0; }
     private static Long nullableNum(Object value) { return value instanceof Number n ? n.longValue() : null; }

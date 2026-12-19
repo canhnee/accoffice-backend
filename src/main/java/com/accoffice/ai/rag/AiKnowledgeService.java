@@ -216,7 +216,8 @@ public class AiKnowledgeService {
                         new BusinessException(ErrorCode.NOT_FOUND, "Tài khoản không khả dụng."));
         String foldedQuestion = fold(question);
         // Use only folded alphanumerics for the tsquery, never raw user syntax.
-        var terms = java.util.Arrays.stream(foldedQuestion.split(" "))
+        String focused = foldedQuestion.replaceAll("\\b(quy trinh|noi bo|tai lieu|tra loi|tham chieu|may ngay|bao lau|truoc bao|mot cau|ngan gon|cong ty|thong tin)\\b", " ");
+        var terms = java.util.Arrays.stream(focused.split(" "))
                 .filter(t -> t.length() >= 2 && !STOP.contains(t)).distinct().limit(24).toList();
         if (terms.isEmpty()) return List.of();
         String query = String.join(" | ", terms);
@@ -251,7 +252,7 @@ public class AiKnowledgeService {
         }
         if (hasVectors) {
             try {
-                List<Double> queryVector = gateway.embed(question);
+                List<Double> queryVector = gateway.embed("query: " + question);
                 if (!queryVector.isEmpty() && queryVector.size() <= 2_000) {
                     String vectorLiteral = mapper.writeValueAsString(queryVector);
                     vector = db.sql("""
@@ -277,7 +278,10 @@ public class AiKnowledgeService {
         }
         var ranks = new java.util.LinkedHashMap<Long, Double>();
         addRanks(ranks, lexical);
-        addRanks(ranks, vector.stream().filter(r -> r.score() >= 0.50).toList());
+        // E5 has a high cosine baseline. A generic shared word alone is insufficient evidence.
+        double strong = model.contains("e5") ? 0.89 : 0.75;
+        addRanks(ranks, vector.stream().filter(r -> r.score() >= strong ||
+                (r.score() >= 0.50 && lexicalScore(keywords, r.candidate().folded(), r.candidate().title()) >= 1.0)).toList());
         var byId = new java.util.HashMap<Long, Candidate>();
         candidates.forEach(c -> byId.put(c.id(), c));
         vector.forEach(r -> byId.put(r.candidate().id(), r.candidate()));
@@ -292,7 +296,7 @@ public class AiKnowledgeService {
         String folded = fold(question);
         if (!(folded.contains("bhxh") || folded.contains("bao hiem xa hoi"))) return List.of();
         String code = firstMatch(question, "(?<!\\d)\\d{3,12}(?!\\d)");
-        String area = folded.replace("bao hiem xa hoi", "bhxh");
+        String area = folded.replace("bao hiem xa hoi", "bhxh").replaceAll("\\btp\\b", "thanh pho");
         String commune = areaAfter(area, "xa|phuong|thi tran");
         String province = areaAfter(area, "tinh|thanh pho");
         if (code == null && commune == null && province == null) return List.of();
@@ -302,13 +306,8 @@ public class AiKnowledgeService {
             sql.append(" AND (ma_cq=? OR ma_xa=? OR ma_tinh=?)");
             params.add(code); params.add(code); params.add(code);
         }
-        if (commune != null && !commune.isBlank()) {
-            String[] words = commune.split(" ");
-            for (String word : words) if (word.length() >= 2) { sql.append(" AND translate(lower(ten_xa), 'áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểệíìỉĩịóòỏõọôốồổỗơớờởỡợúùủũụưứừửữựýỳỷỹỵđ', 'aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyyd') LIKE ?"); params.add("%" + word + "%"); }
-        }
-        if (province != null && !province.isBlank()) {
-            for (String word : province.split(" ")) if (word.length() >= 2) { sql.append(" AND translate(lower(ten_tinh), 'áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểệíìỉĩịóòỏõọôốồởỡợúùủũụưứừửữựýỳỹỵđ', 'aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyd') LIKE ?"); params.add("%" + word + "%"); }
-        }
+        addAreaFilter(sql, params, "ten_xa", commune);
+        addAreaFilter(sql, params, "ten_tinh", province);
         sql.append(" ORDER BY ten_tinh, ten_xa LIMIT 101");
         var spec = db.sql(sql.toString()); for (Object p : params) spec = spec.param(p);
         var rows = spec.query((rs, n) -> new BhxhRow(rs.getLong("id"), rs.getString("ma_tinh"), rs.getString("ten_tinh"),
@@ -397,6 +396,36 @@ public class AiKnowledgeService {
                 }).optional().orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND, "Không tìm thấy nguồn tham khảo hoặc bạn không có quyền mở nguồn này."));
     }
 
+    // Upgrade local keyword-only chunks in place. Reindexing the whole source would
+    // delete the old chunk IDs and invalidate otherwise current conversation citations.
+    @Scheduled(initialDelay = 15000, fixedDelay = 30000)
+    public void fillMissingLocalVectors() {
+        if (!properties.isRagEnabled() || !"multilingual-e5-small".equals(properties.getEmbeddingModel())
+                || !"http://127.0.0.1:18147/v1/embeddings".equals(properties.getEmbeddingEndpoint())) return;
+        record Missing(long id, String title, String content) {}
+        var pending = db.sql("""
+                SELECT c.id,c.title,c.content FROM ai_document_chunks c
+                JOIN ai_knowledge_sources s ON s.id=c.knowledge_source_id
+                WHERE c.embedding_vector IS NULL AND s.enabled AND s.status='READY'
+                  AND s.active_version=c.source_version ORDER BY c.id LIMIT 5
+                """).query((r,n) -> new Missing(r.getLong(1), r.getString(2), r.getString(3))).list();
+        for (var chunk : pending) {
+            try {
+                var vector = gateway.embed("passage: " + chunk.title() + " " + chunk.content());
+                if (vector.size() != 384) return;
+                String json = mapper.writeValueAsString(vector);
+                db.sql("""
+                        UPDATE ai_document_chunks c SET embedding_model=?,embedding=CAST(? AS jsonb),
+                          embedding_vector=CAST(? AS vector)
+                        FROM ai_knowledge_sources s WHERE c.id=? AND c.embedding_vector IS NULL
+                          AND c.knowledge_source_id=s.id AND s.active_version=c.source_version AND s.enabled AND s.status='READY'
+                        """).param(properties.getEmbeddingModel()).param(json).param(json).param(chunk.id()).update();
+            } catch (com.accoffice.ai.gateway.AiGatewayException | com.fasterxml.jackson.core.JsonProcessingException ex) {
+                return; // Local service is optional. Retry on the next batch.
+            }
+        }
+    }
+
     @Scheduled(fixedDelayString = "${app.ai.index-poll-ms:5000}")
     public void processNextJob() {
         // Keep the source row as a tombstone. Deleting it would destroy the
@@ -462,7 +491,7 @@ public class AiKnowledgeService {
             try {
                 int dimensions = -1;
                 for (Chunk chunk : chunks) {
-                    List<Double> vector = gateway.embed("passage: " + chunk.text());
+                    List<Double> vector = gateway.embed("passage: " + title + " " + chunk.text());
                     if(vector.isEmpty()||vector.size()>2_000||(dimensions!=-1&&dimensions!=vector.size())) {
                         embeddingsAvailable=false; vectors.clear(); break;
                     }
@@ -633,7 +662,8 @@ public class AiKnowledgeService {
         tokens.removeIf(t -> t.length() < 2 || STOP.contains(t));
         if (tokens.isEmpty()) return score;
         int hits = 0;
-        for (String token : tokens) if (content.contains(token) || foldedTitle.contains(token)) hits++;
+        String haystack = " " + content + " " + foldedTitle + " ";
+        for (String token : tokens) if (haystack.contains(" " + token + " ")) hits++;
         score += ((double) hits / tokens.size()) * 3;
         return score;
     }
@@ -661,8 +691,25 @@ public class AiKnowledgeService {
         Matcher m = Pattern.compile(regex).matcher(input);
         return m.find() ? m.group() : null;
     }
+    private static void addAreaFilter(StringBuilder sql, List<Object> params, String column, String value) {
+        if (value == null || value.isBlank()) return;
+        String accents = "áàảãạăắằẳẵặâấầẩẫậéèẻẽẹêếềểễệíìỉĩịóòỏõọôốồổỗộơớờởỡợúùủũụưứừửữựýỳỷỹỵđ";
+        String normalized = fold(accents);
+        String pattern = switch (column) {
+            case "ten_xa" -> "^(xa |phuong |thi tran )";
+            case "ten_tinh" -> "^(tinh |thanh pho |tp )";
+            default -> throw new IllegalArgumentException();
+        };
+        sql.append(" AND regexp_replace(translate(lower(").append(column)
+                .append("), ?, ?), ?, '') = ?");
+        params.add(accents);
+        params.add(normalized);
+        params.add(pattern);
+        params.add(value);
+    }
+
     private static String areaAfter(String folded, String keyRegex) {
-        Matcher m = Pattern.compile("(?:" + keyRegex + ")\\s+([\\p{L}0-9 ]{2,70}?)(?=\\s+(?:tinh|thanh pho|ma|co quan|bhxh|la|la gi|bao nhieu)\\b|[,;?.]|$)").matcher(folded);
+        Matcher m = Pattern.compile("\\b(?:" + keyRegex + ")\\s+([\\p{L}0-9 ]{2,70}?)(?=\\s+(?:xa|phuong|thi tran|tinh|thanh pho|ma|co quan|bhxh|la|la gi|bao nhieu|tra loi|giup)\\b|[,;?.]|$)").matcher(folded);
         return m.find() ? m.group(1).strip() : null;
     }
     private record SourceState(long id, String activeVersion, boolean enabled) {}

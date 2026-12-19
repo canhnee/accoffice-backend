@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class ChatRouteTest {
     @ParameterizedTest
     @CsvSource({
-        "SĐT công ty 0912345678,CHAT", "BHXH 00993,BHXH", "Máy mới cắm USB ký số mà không thấy thiết bị,DOCUMENTS", "PDF là gì,CHAT", "Xin chào,CHAT", "MST là gì?,CHAT", "Cách tính thuế VAT,CHAT", "BHXH là gì,CHAT",
+        "SĐT công ty 0912345678,CHAT", "BHXH 00993,BHXH", "Máy mới cắm USB ký số mà không thấy thiết bị,DOCUMENTS", "PDF là gì,CHAT", "Xin chào,CHAT", "MST là gì?,CHAT", "MST là gì? Trả lời ngắn,CHAT", "Bên mình có mẫu hóa đơn nào của MISA?,INVOICE_SAMPLES", "Tra hóa đơn số 125,INVOICE_LOOKUP", "Tính VAT 8% cho 1 triệu,VAT", "Cách tính thuế VAT,CHAT", "BHXH là gì,CHAT",
         "Kiểm tra số điện thoại 0912345678,CHAT", "Tra cứu mã đơn 1234567890,CHAT",
         "Quy trình tạm ứng nội bộ,DOCUMENTS", "Theo file PDF này thì sao,DOCUMENTS",
         "Cơ quan BHXH phường An Bình,BHXH", "Tra MST,ASK_TAX", "tra mst 0101234567,BUSINESS",

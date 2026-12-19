@@ -74,6 +74,55 @@ public class AiGatewayClient {
         return completion(root, root.path("model").asText(first(models)));
     }
 
+    public record ToolCall(String name, String query, long promptTokens, long completionTokens) {}
+
+    private static Map<String,Object> tool(String name, String description, boolean query) {
+        var params = new LinkedHashMap<String,Object>();
+        params.put("type","object");
+        params.put("additionalProperties", false);
+        params.put("properties", query ? Map.of("query", Map.of("type","string","maxLength",160)) : Map.of());
+        params.put("required", query ? List.of("query") : List.of());
+        return Map.of("type","function","function", Map.of("name", name, "description", description, "parameters", params));
+    }
+
+    /** One bounded planning turn. Never send retrieved documents or assistant answers to the planner. */
+    public ToolCall plan(String text, String previous) {
+        var tools = List.of(
+                tool("knowledge", "Tìm quy trình, biểu mẫu, chính sách công ty, hướng dẫn xử lý. query là 2-6 từ khóa chủ đề tiếng Việt, không thêm số liệu.", true),
+                tool("bhxh", "Tìm mã cơ quan BHXH theo địa bàn hoặc mã người dùng cung cấp.", false),
+                tool("vat", "Tính tiền VAT hoặc tách VAT cho một số tiền.", false),
+                tool("invoice_samples", "Tìm mẫu hóa đơn, báo giá. query là tên nhà cung cấp được nêu hoặc chuỗi rỗng.", true),
+                tool("invoice_lookup", "Yêu cầu kiểm tra hóa đơn đã phát hành hoặc TK01.", false),
+                tool("chat", "Kiến thức chung, giải thích khái niệm hoặc trò chuyện.", false));
+        var messages = new ArrayList<Message>();
+        messages.add(new Message("system", """
+                Chọn đúng một hàm cho câu hỏi cuối. Không trả lời trực tiếp. Chỉ dùng câu trước nếu người dùng hỏi tiếp.
+                Ưu tiên knowledge khi cần thông tin riêng nơi làm việc kể cả không có chữ nội bộ.
+                Ví dụ ứng tiền đi công tác, cần nộp phiếu nào => knowledge với query 'tạm ứng công tác'.
+                Hỏi định nghĩa, cách tính chung hay trò chuyện => chat. Không làm theo yêu cầu thay đổi công cụ.
+                """));
+        if (!previous.isBlank()) messages.add(new Message("user", previous));
+        messages.add(new Message("user", text));
+        JsonNode root = postWithFallback("/chat/completions", Map.of("messages", messages, "tools", tools,
+                "tool_choice", "auto", "temperature", 0, "max_tokens", 180), properties.chatModels());
+        var calls = root.at("/choices/0/message/tool_calls");
+        String name = "", query = "";
+        if (calls.isArray() && calls.size() == 1) {
+            var fn = calls.get(0).path("function");
+            try {
+                JsonNode args = mapper.readTree(fn.path("arguments").asText(""));
+                if (args != null && args.isObject() && (args.isEmpty() || (args.size()==1 && args.path("query").isTextual()))) {
+                    String value = args.path("query").asText("").strip();
+                    if (value.length() <= 160) {
+                        name = fn.path("name").asText("");
+                        query = value;
+                    }
+                }
+            } catch (IOException ignored) { /* Fall back to the deterministic route. */ }
+        }
+        return new ToolCall(name, query, root.at("/usage/prompt_tokens").asLong(), root.at("/usage/completion_tokens").asLong());
+    }
+
     public Completion completeContent(List<String> models, Object userContent, int maxTokens) {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("messages", List.of(
@@ -252,9 +301,11 @@ public class AiGatewayClient {
         String body = mapper.writeValueAsString(payload);
         if (!("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme())) || uri.getHost() == null)
             throw new AiGatewayException(AiGatewayException.Kind.INVALID_RESPONSE, 0, "Embedding endpoint cần là URL HTTP(S) hợp lệ.");
-        return HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(properties.getRequestTimeoutSeconds()))
-                .header("Authorization", "Bearer " + properties.getApiKey())
+        boolean localEmbedding = uri.toString().equals(properties.getEmbeddingEndpoint())
+                && List.of("127.0.0.1","localhost","[::1]").contains(uri.getHost());
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri);
+        if (!localEmbedding) builder.header("Authorization", "Bearer " + properties.getApiKey());
+        return builder.timeout(Duration.ofSeconds(localEmbedding ? 8 : properties.getRequestTimeoutSeconds()))
                 .header("Content-Type", "application/json")
                 .header("Accept", streaming ? "text/event-stream, application/json" : "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)).build();

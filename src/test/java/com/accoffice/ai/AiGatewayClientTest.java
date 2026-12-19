@@ -50,12 +50,12 @@ class AiGatewayClientTest {
         assertEquals(2, count.get());
     }
 
-    @Test void usesConfiguredEmbeddingEndpointWithSharedBearerKey() throws Exception {
+    @Test void loopbackEmbeddingDoesNotReceiveChatBearerKey() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         AtomicReference<String> path = new AtomicReference<>();
         server.createContext("/custom/embed", exchange -> {
             path.set(exchange.getRequestURI().getPath());
-            assertEquals("Bearer mock-secret", exchange.getRequestHeaders().getFirst("Authorization"));
+            assertNull(exchange.getRequestHeaders().getFirst("Authorization"));
             byte[] body = "{\"data\":[{\"embedding\":[0.25,-0.5]}]}".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, body.length); exchange.getResponseBody().write(body); exchange.close();
@@ -66,5 +66,28 @@ class AiGatewayClientTest {
         properties.setEmbeddingEndpoint("http://127.0.0.1:" + server.getAddress().getPort() + "/custom/embed");
         var vector = new AiGatewayClient(properties,new ObjectMapper()).embed("synthetic text");
         assertEquals("/custom/embed",path.get()); assertEquals(List.of(0.25,-0.5),vector);
+    }
+
+    @Test void plannerReadsOneNativeFunctionCallAndTracksTokens() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            var request = new ObjectMapper().readTree(exchange.getRequestBody());
+            assertEquals("auto",request.path("tool_choice").asText());
+            assertEquals("function",request.at("/tools/0/type").asText());
+            byte[] body = """
+                    {"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"knowledge","arguments":"{\\"query\\":\\"tam ung\\"}"}}]}}],
+                     "usage":{"prompt_tokens":17,"completion_tokens":5}}
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        var props = new AiProperties();
+        props.setBaseUrl("http://127.0.0.1:"+server.getAddress().getPort());
+        props.setChatModel("test");
+        props.setApiKey("test");
+        var call = new AiGatewayClient(props,new ObjectMapper()).plan("Hỏi thủ tục", "");
+        assertEquals(new AiGatewayClient.ToolCall("knowledge","tam ung",17,5),call);
     }
 }

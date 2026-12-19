@@ -305,4 +305,16 @@ class AiCoreIntegrationTest {
         assertTrue(db.sql("SELECT knowledge_invalidated FROM ai_messages WHERE id=?").param(b).query(Boolean.class).single());
         assertTrue(db.sql("SELECT knowledge_invalidated FROM ai_messages WHERE id=?").param(c).query(Boolean.class).single());
     }
+
+    @Test void insuranceLookupDisambiguatesVietnameseProvinceAndCommune() {
+        db.sql("""
+                INSERT INTO bhxh(ma_tinh,ten_tinh,ma_xa,ten_xa,ma_cq,ten_cq) VALUES
+                ('01','Hà Nội','01234','An Bình','00993','Test A'),
+                ('02','Hải Phòng','04321','An Bình','00555','Test B')
+                """).update();
+        assertTrue(knowledge.searchBhxh("Mã cơ quan BHXH phường An Bình", 5).isEmpty());
+        var hits = knowledge.searchBhxh("Mã cơ quan BHXH phường An Bình thành phố Hà Nội", 5);
+        assertEquals(1, hits.size());
+        assertTrue(hits.get(0).excerpt().contains("00993"));
+    }
 }

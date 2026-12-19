@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.*;
         "BOOTSTRAP_ADMIN_PASSWORD=",
         // V13 requires pgvector; V15/V16 add immutable and transitive RAG provenance. Set
         // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:17}"
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:20}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -274,6 +274,26 @@ class AiCoreIntegrationTest {
         assertTrue((Boolean) method.invoke(filter, errorDispatch), "Filter must skip ERROR dispatch");
     }
 
+    @Test void fileLookupChecksRoleBeforeReturningChunks() {
+        long file = db.sql("""
+            INSERT INTO files(section,name,mime,size,minio_key,scope,is_internal)
+            VALUES ('internal','report.txt','text/plain',100,'test-ai-key','SHARED',true) RETURNING id
+            """).query(Long.class).single();
+        long source = db.sql("""
+            INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,active_version,chunk_count,enabled_by)
+            VALUES ('FILE',?,'report',TRUE,'READY','test-v1',1,?) RETURNING id
+            """).param(file).param(adminId).query(Long.class).single();
+        db.sql("""
+            INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded)
+            VALUES (?,'test-v1',0,'report','','privatemarker','privatemarker')
+            """).param(source).update();
+        assertTrue(knowledge.searchArticles(userA, "privatemarker", 5).isEmpty());
+        assertEquals(1, knowledge.searchArticles(adminId, "privatemarker", 5).size());
+        db.sql("UPDATE files SET scope='PERSONAL',owner_id=? WHERE id=?").param(userA).param(file).update();
+        assertTrue(knowledge.searchArticles(userA, "privatemarker", 5).isEmpty());
+        db.sql("UPDATE files SET scope='SHARED',owner_id=NULL WHERE id=?").param(file).update();
+        assertEquals(1, knowledge.searchArticles(userA, "privatemarker", 5).size());
+    }
     @Test void transitiveMessageInvalidationHidesDerivedAnswers() {
         var conv = chat.create(userA);
         UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID();

@@ -210,9 +210,17 @@ public class AiKnowledgeService {
                 .param(articleId).update();
     }
 
-    public List<SearchResult> searchArticles(String question, int topK) {
+    public List<SearchResult> searchArticles(long userId, String question, int topK) {
+        boolean admin = db.sql("SELECT role='ADMIN' FROM users WHERE id=? AND active")
+                .param(userId).query(Boolean.class).optional().orElseThrow(() ->
+                        new BusinessException(ErrorCode.NOT_FOUND, "Tài khoản không khả dụng."));
         String foldedQuestion = fold(question);
-        if (foldedQuestion.isBlank()) return List.of();
+        // Use only folded alphanumerics for the tsquery, never raw user syntax.
+        var terms = java.util.Arrays.stream(foldedQuestion.split(" "))
+                .filter(t -> t.length() >= 2 && !STOP.contains(t)).distinct().limit(24).toList();
+        if (terms.isEmpty()) return List.of();
+        String query = String.join(" | ", terms);
+        String keywords = String.join(" ", terms);
         List<Candidate> candidates = db.sql("""
                 SELECT c.id, s.id AS source_id, s.source_type, s.source_ref, c.source_version, c.title,
                        c.heading_path, c.content, c.content_folded, c.embedding_model
@@ -222,15 +230,15 @@ public class AiKnowledgeService {
                 WHERE s.source_type IN ('ARTICLE','FILE') AND s.enabled=TRUE AND s.status='READY'
                   AND s.active_version=c.source_version
                   AND ((s.source_type='ARTICLE' AND a.id IS NOT NULL)
-                    OR (s.source_type='FILE' AND f.id IS NOT NULL AND f.scope IN ('SHARED','INTERNAL') AND f.status='READY' AND f.deleted_at IS NULL))
-                  AND (c.search_vector @@ plainto_tsquery('simple', ?) OR c.content_folded LIKE ?)
-                ORDER BY ts_rank(c.search_vector, plainto_tsquery('simple', ?)) DESC, s.id, c.chunk_index LIMIT 500
-                """).param(foldedQuestion).param("%" + foldedQuestion + "%").param(foldedQuestion)
+                    OR (s.source_type='FILE' AND f.id IS NOT NULL AND f.scope IN ('SHARED','INTERNAL') AND (? OR (f.scope='SHARED' AND NOT f.is_internal)) AND f.status='READY' AND f.deleted_at IS NULL))
+                  AND (c.search_vector @@ to_tsquery('simple', ?) OR c.content_folded LIKE ?)
+                ORDER BY ts_rank(c.search_vector, to_tsquery('simple', ?)) DESC, s.id, c.chunk_index LIMIT 500
+                """).param(admin).param(query).param("%" + keywords + "%").param(query)
                 .query((rs, n) -> new Candidate(rs.getLong("id"), rs.getLong("source_id"), rs.getString("source_type"),
                 rs.getLong("source_ref"), rs.getString("source_version"), rs.getString("title"), rs.getString("heading_path"),
                 rs.getString("content"), rs.getString("content_folded"), rs.getString("embedding_model"))).list();
-        var lexical = candidates.stream().map(c -> new Ranked(c, lexicalScore(foldedQuestion, c.folded(), c.title())))
-                .filter(r -> r.score() > 0).sorted(Comparator.comparingDouble(Ranked::score).reversed()).limit(40).toList();
+        var lexical = candidates.stream().map(c -> new Ranked(c, lexicalScore(keywords, c.folded(), c.title())))
+                .filter(r -> r.score() >= 1.0).sorted(Comparator.comparingDouble(Ranked::score).reversed()).limit(40).toList();
         List<Ranked> vector = List.of();
         String model = properties.getEmbeddingModel();
         boolean hasVectors = false;
@@ -256,10 +264,10 @@ public class AiKnowledgeService {
                             WHERE s.source_type IN ('ARTICLE','FILE') AND s.enabled=TRUE AND s.status='READY'
                               AND s.active_version=c.source_version AND c.embedding_vector IS NOT NULL
                               AND ((s.source_type='ARTICLE' AND a.id IS NOT NULL)
-                                OR (s.source_type='FILE' AND f.id IS NOT NULL AND f.scope IN ('SHARED','INTERNAL') AND f.status='READY' AND f.deleted_at IS NULL))
+                                OR (s.source_type='FILE' AND f.id IS NOT NULL AND f.scope IN ('SHARED','INTERNAL') AND (? OR (f.scope='SHARED' AND NOT f.is_internal)) AND f.status='READY' AND f.deleted_at IS NULL))
                               AND c.embedding_model=? AND vector_dims(c.embedding_vector)=?
                             ORDER BY c.embedding_vector <=> CAST(? AS vector) LIMIT 40
-                            """).param(vectorLiteral).param(model).param(queryVector.size()).param(vectorLiteral)
+                            """).param(vectorLiteral).param(admin).param(model).param(queryVector.size()).param(vectorLiteral)
                             .query((rs,n)->new Ranked(new Candidate(rs.getLong("id"),rs.getLong("source_id"),rs.getString("source_type"),
                                     rs.getLong("source_ref"),rs.getString("source_version"),rs.getString("title"),rs.getString("heading_path"),
                                     rs.getString("content"),rs.getString("content_folded"),rs.getString("embedding_model")),
@@ -269,7 +277,7 @@ public class AiKnowledgeService {
         }
         var ranks = new java.util.LinkedHashMap<Long, Double>();
         addRanks(ranks, lexical);
-        addRanks(ranks, vector);
+        addRanks(ranks, vector.stream().filter(r -> r.score() >= 0.50).toList());
         var byId = new java.util.HashMap<Long, Candidate>();
         candidates.forEach(c -> byId.put(c.id(), c));
         vector.forEach(r -> byId.put(r.candidate().id(), r.candidate()));
@@ -282,10 +290,12 @@ public class AiKnowledgeService {
 
     public List<SearchResult> searchBhxh(String question, int topK) {
         String folded = fold(question);
-        if (!(folded.contains("bhxh") || folded.contains("bao hiem xa hoi")) || !folded.matches(".*(ma|co quan|xa|phuong|thi tran|tinh|ma cq).*")) return List.of();
+        if (!(folded.contains("bhxh") || folded.contains("bao hiem xa hoi"))) return List.of();
         String code = firstMatch(question, "(?<!\\d)\\d{3,12}(?!\\d)");
-        String commune = areaAfter(folded, "xa|phuong|thi tran");
-        String province = areaAfter(folded, "tinh|thanh pho");
+        String area = folded.replace("bao hiem xa hoi", "bhxh");
+        String commune = areaAfter(area, "xa|phuong|thi tran");
+        String province = areaAfter(area, "tinh|thanh pho");
+        if (code == null && commune == null && province == null) return List.of();
         StringBuilder sql = new StringBuilder("SELECT id, ma_tinh, ten_tinh, ma_xa, ten_xa, ma_cq, ten_cq FROM bhxh WHERE 1=1");
         var params = new ArrayList<Object>();
         if (code != null) {
@@ -343,7 +353,7 @@ public class AiKnowledgeService {
         return db.sql("""
                 SELECT m.conversation_id, cv.user_id, u.role AS user_role, m.knowledge_invalidated, ms.source_type, ms.source_ref, ms.source_title, ms.heading_path,
                        ms.excerpt, ms.source_version, ms.knowledge_source_id, s.enabled, s.status, s.active_version,
-                       a.id AS article_id, f.id AS file_id, f.scope AS file_scope, f.status AS file_status, f.deleted_at AS file_deleted_at,
+                       a.id AS article_id, f.id AS file_id, f.scope AS file_scope, f.is_internal AS file_internal, f.status AS file_status, f.deleted_at AS file_deleted_at,
                        c.content, c.source_version AS chunk_version,
                        h.id AS bhxh_id, h.ma_tinh, h.ten_tinh, h.ma_xa, h.ten_xa, h.ma_cq, h.ten_cq
                 FROM ai_message_sources ms JOIN ai_messages m ON m.id=ms.assistant_message_id
@@ -373,7 +383,7 @@ public class AiKnowledgeService {
                                 || !rs.getString("source_version").equals(rs.getString("chunk_version"))) {
                             throw new BusinessException(ErrorCode.NOT_FOUND, "Nguồn này đã được cập nhật hoặc thu hồi.");
                         }
-                        if ("INTERNAL".equals(fileScope) && !"ADMIN".equals(rs.getString("user_role"))) {
+                        if (fileScope == null || !Set.of("SHARED","INTERNAL").contains(fileScope) || (("INTERNAL".equals(fileScope) || rs.getBoolean("file_internal")) && !"ADMIN".equals(rs.getString("user_role")))) {
                             throw new BusinessException(ErrorCode.NOT_FOUND, "Bạn không có quyền mở tài liệu nội bộ này.");
                         }
                     }

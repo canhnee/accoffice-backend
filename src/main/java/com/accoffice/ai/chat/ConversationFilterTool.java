@@ -26,7 +26,26 @@ public final class ConversationFilterTool {
             String error
     ) {}
 
-    public record BusinessFilter(String kind, String value, String label) {}
+    public record BusinessFilter(
+            boolean onlyErrors,
+            String addressKey,
+            String addressLabel,
+            String statusKey,
+            String statusLabel,
+            List<String> unsupportedCriteria
+    ) {
+        public boolean hasAnySupportedCondition() {
+            return onlyErrors || addressKey != null || statusKey != null;
+        }
+
+        public String describe() {
+            List<String> parts = new ArrayList<>();
+            if (onlyErrors) parts.add("mã tra cứu lỗi");
+            if (addressLabel != null) parts.add(addressLabel);
+            if (statusLabel != null) parts.add(statusLabel);
+            return String.join(" và ", parts);
+        }
+    }
 
     public record PersonalFileCriteria(
             boolean filtered,
@@ -34,68 +53,106 @@ public final class ConversationFilterTool {
             LocalDate toDateExclusive,
             String dateLabel,
             String fileType,
-            String fileTypeLabel
+            String fileTypeLabel,
+            String invalidDateRaw,
+            List<String> unsupportedCriteria
     ) {}
 
-    private static final Map<String, List<String>> CITY_ALIASES = Map.of(
+    // Never include ambiguous business abbreviations like "dn" (doanh nghiệp) as a city alias.
+    private static final Map<String, List<String>> CITY_ALIASES = new LinkedHashMap<>();
+    static {
+        CITY_ALIASES.put("ha noi", List.of("ha noi", "tp ha noi", "thanh pho ha noi", "o hn", "tai hn", "tp hn", "thanh pho hn"));
+        CITY_ALIASES.put("ho chi minh", List.of("ho chi minh", "tp ho chi minh", "tp hcm", "tphcm", "hcm", "sai gon"));
+        CITY_ALIASES.put("da nang", List.of("da nang", "tp da nang", "thanh pho da nang"));
+        CITY_ALIASES.put("hai phong", List.of("hai phong", "tp hai phong", "thanh pho hai phong"));
+        CITY_ALIASES.put("can tho", List.of("can tho", "tp can tho", "thanh pho can tho"));
+    }
+
+    private static final Map<String, List<String>> ADDRESS_MATCH_ALIASES = Map.of(
             "ha noi", List.of("ha noi", "tp ha noi", "thanh pho ha noi", "hn"),
             "ho chi minh", List.of("ho chi minh", "tp ho chi minh", "tp hcm", "tphcm", "hcm", "sai gon"),
-            "da nang", List.of("da nang", "tp da nang", "dn"),
-            "hai phong", List.of("hai phong", "tp hai phong", "hp"),
-            "can tho", List.of("can tho", "tp can tho")
+            "da nang", List.of("da nang", "tp da nang", "thanh pho da nang"),
+            "hai phong", List.of("hai phong", "tp hai phong", "thanh pho hai phong"),
+            "can tho", List.of("can tho", "tp can tho", "thanh pho can tho")
+    );
+
+    private static final Map<String, String> CITY_LABELS = Map.of(
+            "ha noi", "Hà Nội",
+            "ho chi minh", "TP. Hồ Chí Minh",
+            "da nang", "Đà Nẵng",
+            "hai phong", "Hải Phòng",
+            "can tho", "Cần Thơ"
     );
 
     private static final Pattern LOCATION_AFTER = Pattern.compile(
-            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+([\\p{L}0-9\\s]{2,40}?)(?:\\s+(?:khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua)|[?.,!]|$)"
+            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+([\\p{L}0-9\\s]{2,40}?)(?:\\s+(?:va|ma|nhung|dang|con|ngung|tam|da|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi)|[?.,!]|$)"
     );
     private static final Pattern EXPLICIT_DATE = Pattern.compile("\\b(\\d{1,2})/(\\d{1,2})(?:/(\\d{4}))?\\b");
+
+    private static final Pattern UNSUPPORTED_BIZ_CRITERIA = Pattern.compile(
+            "\\b(nganh nghe|linh vuc|von dieu le|von|nguoi dai dien|giam doc|ngay thanh lap|thanh lap nam|quy mo|doanh thu|chi nhanh)\\b"
+    );
+    private static final Pattern UNSUPPORTED_FILE_CRITERIA = Pattern.compile(
+            "\\b(thu muc|folder|dung luong|kich thuoc|lon hon|nho hon|nam nay|nam ngoai|thang truoc|tuan truoc)\\b"
+    );
 
     private ConversationFilterTool() {}
 
     public static BusinessFilter parseBusinessFilter(String question) {
         String q = AiKnowledgeService.fold(question);
-        if (q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi)\\b.*")) {
-            return new BusinessFilter("ERROR", "error", "mã tra cứu lỗi");
-        }
+        boolean onlyErrors = q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi)\\b.*");
+
+        String statusKey = null;
+        String statusLabel = null;
         if (q.matches(".*\\b(ngung hoat dong|tam ngung|da dong|nghi|giai the)\\b.*")) {
-            return new BusinessFilter("STATUS", "ngung", "trạng thái ngừng/tạm ngừng");
-        }
-        if (q.matches(".*\\b(dang hoat dong|con hoat dong|hoat dong binh thuong)\\b.*")) {
-            return new BusinessFilter("STATUS", "dang hoat dong", "trạng thái đang hoạt động");
+            statusKey = "ngung";
+            statusLabel = "trạng thái ngừng/tạm ngừng";
+        } else if (q.matches(".*\\b(dang hoat dong|con hoat dong|hoat dong binh thuong)\\b.*")) {
+            statusKey = "dang hoat dong";
+            statusLabel = "trạng thái đang hoạt động";
         }
 
-        // Check known city/province aliases first for accurate Vietnamese matching.
+        String addressKey = null;
+        String addressLabel = null;
         for (var entry : CITY_ALIASES.entrySet()) {
             for (String alias : entry.getValue()) {
                 if (Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(q).find()) {
-                    String display = switch (entry.getKey()) {
-                        case "ha noi" -> "Hà Nội";
-                        case "ho chi minh" -> "TP. Hồ Chí Minh";
-                        case "da nang" -> "Đà Nẵng";
-                        case "hai phong" -> "Hải Phòng";
-                        case "can tho" -> "Cần Thơ";
-                        default -> entry.getKey();
-                    };
-                    return new BusinessFilter("ADDRESS", entry.getKey(), "địa chỉ tại " + display);
+                    addressKey = entry.getKey();
+                    addressLabel = "địa chỉ tại " + CITY_LABELS.getOrDefault(addressKey, addressKey);
+                    break;
+                }
+            }
+            if (addressKey != null) break;
+        }
+        if (addressKey == null) {
+            Matcher m = LOCATION_AFTER.matcher(q);
+            if (m.find()) {
+                String raw = m.group(1).strip();
+                if (!raw.isBlank() && !Set.of("dau", "day", "tren", "so do", "danh sach").contains(raw)) {
+                    addressKey = raw;
+                    addressLabel = "địa chỉ chứa \"" + raw + "\"";
                 }
             }
         }
 
-        Matcher m = LOCATION_AFTER.matcher(q);
-        if (m.find()) {
-            String raw = m.group(1).strip();
-            if (!raw.isBlank() && !raw.equals("dau") && !raw.equals("day") && !raw.equals("tren")) {
-                return new BusinessFilter("ADDRESS", raw, "địa chỉ chứa \"" + raw + "\"");
-            }
+        List<String> unsupported = new ArrayList<>();
+        Matcher um = UNSUPPORTED_BIZ_CRITERIA.matcher(q);
+        while (um.find()) {
+            String term = um.group(1);
+            if (!unsupported.contains(term)) unsupported.add(term);
         }
-        return null;
+
+        if (!onlyErrors && addressKey == null && statusKey == null && unsupported.isEmpty()) {
+            return null;
+        }
+        return new BusinessFilter(onlyErrors, addressKey, addressLabel, statusKey, statusLabel, unsupported);
     }
 
     public static boolean matchesLocation(BusinessRow row, String addressKey) {
         String addr = " " + AiKnowledgeService.fold(row.address()) + " ";
-        List<String> aliases = CITY_ALIASES.getOrDefault(addressKey, List.of(addressKey));
+        List<String> aliases = ADDRESS_MATCH_ALIASES.getOrDefault(addressKey, List.of(addressKey));
         for (String alias : aliases) {
-            if (addr.contains(" " + alias + " ") || addr.contains(alias)) {
+            if (addr.contains(" " + alias + " ") || (alias.length() >= 4 && addr.contains(alias))) {
                 return true;
             }
         }
@@ -108,9 +165,11 @@ public final class ConversationFilterTool {
         LocalDate from = null;
         LocalDate to = null;
         String dateLabel = null;
+        String invalidDateRaw = null;
 
         Matcher dm = EXPLICIT_DATE.matcher(question);
         if (dm.find()) {
+            String raw = dm.group(0);
             int day = Integer.parseInt(dm.group(1));
             int month = Integer.parseInt(dm.group(2));
             int year = dm.group(3) != null ? Integer.parseInt(dm.group(3)) : todayVn.getYear();
@@ -119,8 +178,8 @@ public final class ConversationFilterTool {
                 from = parsed;
                 to = parsed.plusDays(1);
                 dateLabel = "ngày " + parsed.format(DATE_VN);
-            } catch (Exception ignored) {
-                // Keep null to signal invalid/missing date below
+            } catch (Exception ex) {
+                invalidDateRaw = raw;
             }
         } else if (q.contains("hom qua")) {
             from = todayVn.minusDays(1);
@@ -163,8 +222,15 @@ public final class ConversationFilterTool {
             fileTypeLabel = "tệp nén";
         }
 
-        boolean filtered = from != null || fileType != null;
-        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileType, fileTypeLabel);
+        List<String> unsupported = new ArrayList<>();
+        Matcher um = UNSUPPORTED_FILE_CRITERIA.matcher(q);
+        while (um.find()) {
+            String term = um.group(1);
+            if (!unsupported.contains(term)) unsupported.add(term);
+        }
+
+        boolean filtered = from != null || fileType != null || invalidDateRaw != null || !unsupported.isEmpty();
+        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileType, fileTypeLabel, invalidDateRaw, unsupported);
     }
 
     public static String fileTypeSqlCondition(String fileType) {
@@ -181,9 +247,9 @@ public final class ConversationFilterTool {
 
     public static boolean isBusinessFollowUpQuestion(String question) {
         String q = AiKnowledgeService.fold(question);
-        boolean refersSet = Pattern.compile("\\b(trong so do|trong danh sach|danh sach tren|so tren|cac cong ty do|nhung cong ty do|cac dn do|vua tra|moi tra|cong ty nao|doanh nghiep nao|ma nao)\\b")
+        boolean refersSet = Pattern.compile("\\b(trong so do|trong danh sach|danh sach tren|so tren|cac cong ty do|nhung cong ty do|cac dn do|cac dn|dn nao|vua tra|moi tra|cong ty nao|doanh nghiep nao|ma nao)\\b")
                 .matcher(q).find();
-        boolean hasFilter = Pattern.compile("\\b(ha noi|hn|ho chi minh|hcm|tphcm|sai gon|da nang|hai phong|can tho|dia chi|tinh|thanh pho|hoat dong|ngung|tam ngung|loi|that bai|loc)\\b")
+        boolean hasFilter = Pattern.compile("\\b(ha noi|o hn|tai hn|tp hn|ho chi minh|hcm|tphcm|sai gon|da nang|hai phong|can tho|dia chi|tinh|thanh pho|hoat dong|ngung|tam ngung|loi|that bai|loc|nganh nghe|von|giam doc|nguoi dai dien)\\b")
                 .matcher(q).find()
                 || LOCATION_AFTER.matcher(q).find();
         return refersSet && hasFilter;

@@ -107,6 +107,13 @@ public class AiChatService {
         db.sql("UPDATE ai_conversations SET deleted_at=now(),updated_at=now() WHERE id=? AND user_id=? AND deleted_at IS NULL").param(id).param(userId).update();
     }
 
+    private static boolean isLocalOnly(ChatRoute.Kind kind) {
+        return switch (kind) {
+            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, BUSINESS_FILTER -> true;
+            default -> false;
+        };
+    }
+
     @Transactional
     public SseEmitter send(long userId, Send input) {
         if(!properties.isChatEnabled()) throw new BusinessException(ErrorCode.FORBIDDEN,"Trợ lý AI đang bị tắt trong cấu hình hệ thống.");
@@ -144,10 +151,7 @@ public class AiChatService {
             }
         }
         UUID userMessage=UUID.randomUUID(), assistantMessage=UUID.randomUUID();
-        boolean localOnly = switch (route.kind()) {
-            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, BUSINESS_FILTER -> true;
-            default -> false;
-        };
+        boolean localOnly = isLocalOnly(route.kind());
         db.sql("""
                 INSERT INTO ai_messages(id,conversation_id,role,content,status,rag_enabled,local_only)
                 VALUES (?,?,'USER',?,'COMPLETED',?,?),(?,?,'ASSISTANT','','STREAMING',?,?)
@@ -213,9 +217,10 @@ public class AiChatService {
                 }
             }
             if (stopped.get()) throw new java.util.concurrent.CancellationException();
-            if (route.usesKnowledge() != initial.usesKnowledge()) {
-                db.sql("UPDATE ai_messages SET rag_enabled=? WHERE id IN (?,?)")
-                        .param(route.usesKnowledge()).param(userMessageId).param(assistantId).update();
+            boolean effectiveLocalOnly = isLocalOnly(route.kind());
+            if (route.usesKnowledge() != initial.usesKnowledge() || effectiveLocalOnly != isLocalOnly(initial.kind())) {
+                db.sql("UPDATE ai_messages SET rag_enabled=?, local_only=(local_only OR ?) WHERE id IN (?,?)")
+                        .param(route.usesKnowledge()).param(effectiveLocalOnly).param(userMessageId).param(assistantId).update();
             }
             safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", route.kind().name())));
             var refs=new ArrayList<AiKnowledgeService.SearchResult>();
@@ -226,6 +231,10 @@ public class AiChatService {
             }
             String direct = directAnswer(route, userId, input.conversationId(), refs, question, stopped);
             if (direct != null) {
+                if (route.kind() == ChatRoute.Kind.FEATURE_NAVIGATION && direct.contains("Quản trị viên (Admin)")) {
+                    db.sql("UPDATE ai_messages SET local_only=true WHERE id IN (?,?)")
+                            .param(userMessageId).param(assistantId).update();
+                }
                 // Return exact registry values without sending identifiers to the model for this turn.
                 model = "local-" + route.kind().name();
                 guarded = !refs.isEmpty();
@@ -538,6 +547,14 @@ public class AiChatService {
     private String personalFileCounts(long userId, String question) {
         var todayVn = java.time.LocalDate.now(ConversationFilterTool.VN_ZONE);
         var criteria = ConversationFilterTool.parsePersonalFileCriteria(question, todayVn);
+        if (criteria.invalidDateRaw() != null) {
+            return "Ngày **" + criteria.invalidDateRaw() + "** không hợp lệ. Vui lòng nhập đúng ngày theo định dạng `dd/MM/yyyy` (ví dụ `21/12/2026`).";
+        }
+        if (!criteria.unsupportedCriteria().isEmpty()) {
+            return "Hiện mình chưa hỗ trợ lọc thống kê tệp cá nhân theo điều kiện: **"
+                    + String.join(", ", criteria.unsupportedCriteria())
+                    + "**.\n\nBạn có thể hỏi theo ngày tải lên (`hôm nay`, `hôm qua`, `tuần này`, `tháng này` hoặc `dd/MM/yyyy`) và loại tệp (`PDF`, `Word`, `Excel`, `ảnh`, `tệp nén`), hoặc mở [Tệp của tôi](/library?tool=personal) để lọc trực tiếp.";
+        }
         if (!criteria.filtered()) {
             // Count file records across folders, not versions, uploads or shared files.
             return db.sql("""
@@ -567,7 +584,7 @@ public class AiChatService {
                            count(*) FILTER (WHERE created_at IS NULL) AS missing_date
                     FROM files
                     WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
-                    AND """ + typeCond)
+                      AND (""" + typeCond + ")")
                     .param(fromTs).param(toTs).param(userId)
                     .query((rs, row) -> new long[]{rs.getLong("matched"), rs.getLong("missing_date")})
                     .single();
@@ -578,7 +595,7 @@ public class AiChatService {
                     SELECT count(*) AS matched
                     FROM files
                     WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
-                    AND """ + typeCond)
+                      AND (""" + typeCond + ")")
                     .param(userId).query(Long.class).single();
             missingDate = 0;
         }
@@ -711,6 +728,11 @@ public class AiChatService {
         if (filter == null) {
             return "Bạn muốn lọc danh sách doanh nghiệp vừa tra theo tiêu chí nào? Ví dụ: “ở Hà Nội”, “ở TP.HCM”, “đang hoạt động” hoặc “mã lỗi”.";
         }
+        if (!filter.unsupportedCriteria().isEmpty()) {
+            return "Hiện mình chưa hỗ trợ lọc danh sách doanh nghiệp theo điều kiện: **"
+                    + String.join(", ", filter.unsupportedCriteria())
+                    + "**.\n\nBạn có thể lọc theo địa chỉ (tỉnh/thành phố), trạng thái hoạt động (`đang hoạt động`, `ngừng hoạt động`) hoặc `mã lỗi`.";
+        }
         List<ConversationFilterTool.BusinessRow> rows;
         try {
             rows = mapper.readValue((String) snap[1],
@@ -720,23 +742,23 @@ public class AiChatService {
         }
         var okRows = rows.stream().filter(ConversationFilterTool.BusinessRow::ok).toList();
         var errorRows = rows.stream().filter(r -> !r.ok()).toList();
-        var matched = switch (filter.kind()) {
-            case "ERROR" -> errorRows;
-            case "STATUS" -> okRows.stream()
-                    .filter(r -> AiKnowledgeService.fold(r.status()).contains(filter.value())).toList();
-            default -> okRows.stream()
-                    .filter(r -> ConversationFilterTool.matchesLocation(r, filter.value())).toList();
-        };
+        var matched = filter.onlyErrors() && filter.addressKey() == null && filter.statusKey() == null
+                ? errorRows
+                : okRows.stream().filter(r -> {
+                    boolean okAddr = filter.addressKey() == null || ConversationFilterTool.matchesLocation(r, filter.addressKey());
+                    boolean okStatus = filter.statusKey() == null || AiKnowledgeService.fold(r.status()).contains(filter.statusKey());
+                    return okAddr && okStatus;
+                }).toList();
         OffsetDateTime createdAt = (OffsetDateTime) snap[2];
         String timeVn = createdAt.atZoneSameInstant(ConversationFilterTool.VN_ZONE)
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
 
         StringBuilder out = new StringBuilder();
-        if ("ERROR".equals(filter.kind())) {
+        if (filter.onlyErrors() && filter.addressKey() == null && filter.statusKey() == null) {
             out.append("Có **").append(errorRows.size()).append("/").append(rows.size()).append(" mã** tra cứu lỗi trước đó:\n");
         } else {
             out.append("Có **").append(matched.size()).append("/").append(okRows.size())
-                    .append(" doanh nghiệp tra thành công** khớp tiêu chí **").append(filter.label()).append("**:\n");
+                    .append(" doanh nghiệp tra thành công** khớp tiêu chí **").append(filter.describe()).append("**:\n");
         }
         if (matched.isEmpty()) {
             out.append("- Không có dòng nào khớp tiêu chí này.\n");
@@ -750,7 +772,7 @@ public class AiChatService {
                 }
             }
         }
-        if (!"ERROR".equals(filter.kind()) && !errorRows.isEmpty()) {
+        if (!(filter.onlyErrors() && filter.addressKey() == null && filter.statusKey() == null) && !errorRows.isEmpty()) {
             out.append("\n**Lưu ý mã lỗi (").append(errorRows.size()).append("):** ");
             out.append(String.join("; ", errorRows.stream()
                     .map(r -> r.mst() + " (" + (r.error().isBlank() ? "không tra được" : r.error()) + ")").toList()));

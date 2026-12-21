@@ -86,7 +86,9 @@ record ChatRoute(Kind kind, String code, List<String> businessCodes) {
         if (INVOICE_ALBUM.matcher(q).find() && NAVIGATION.matcher(q).find())
             return of(Kind.INVOICE_NAVIGATION);
         if ((NAVIGATION.matcher(q).find() || FEATURE_STATUS_ASK.matcher(q).find())
-                && !q.contains("la gi") && !INSURANCE.matcher(q).find()
+                && !q.contains("la gi")
+                && !q.matches(".*\\b(xa|phuong|thi tran)\\b.*")
+                && !q.matches(".*\\b\\d{3,9}\\b.*")
                 && AccOfficeCatalog.hasLikelyMatch(text)) {
             return new ChatRoute(Kind.FEATURE_NAVIGATION, text);
         }

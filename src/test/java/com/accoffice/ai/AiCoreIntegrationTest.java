@@ -429,7 +429,7 @@ class AiCoreIntegrationTest {
                 .param(conv.id()).query(Integer.class).single());
     }
 
-    @Test void wave2PersonalFileStatsFiltersByVietnamDateTypeStatusAndOwner() {
+    @Test void wave2PersonalFileStatsFiltersByVietnamDateTypeStatusAndOwner() throws Exception {
         var todayVn = java.time.LocalDate.now(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE);
         var todayMid = todayVn.atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).plusHours(9).toOffsetDateTime();
         var yesterdayMid = todayVn.minusDays(1).atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).plusHours(12).toOffsetDateTime();
@@ -449,8 +449,20 @@ class AiCoreIntegrationTest {
                 SELECT count(*) FROM files
                 WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
                   AND created_at >= ? AND created_at < ?
-                  AND """ + com.accoffice.ai.chat.ConversationFilterTool.fileTypeSqlCondition("PDF"))
+                  AND (""" + com.accoffice.ai.chat.ConversationFilterTool.fileTypeSqlCondition("PDF") + ")")
                 .param(userA).param(fromTs).param(toTs).query(Long.class).single();
         assertEquals(2L, countA);
+
+        // Regression for ANDTRUE bug: no fileType filter must still execute valid SQL
+        var target = org.springframework.test.util.AopTestUtils.getTargetObject(chat);
+        var m = AiChatService.class.getDeclaredMethod("personalFileCounts", long.class, String.class);
+        m.setAccessible(true);
+        String allTodayReply = (String) m.invoke(target, userA, "Hôm nay tôi đã tải lên bao nhiêu file?");
+        assertTrue(allTodayReply.contains("**3 tệp**"));
+
+        // Regression for invalid date: must report error clearly, never silently ignore
+        String invalidDateReply = (String) m.invoke(target, userA, "Ngày 31/02/2026 tôi đã tải lên bao nhiêu file?");
+        assertTrue(invalidDateReply.contains("31/02/2026"));
+        assertTrue(invalidDateReply.contains("không hợp lệ"));
     }
 }

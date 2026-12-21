@@ -151,6 +151,12 @@ public final class AiToolIntentParser {
             return Optional.empty();
         }
 
+        // "kết quả vừa lọc" refers to a snapshot, never to a new filter expression.
+        if (q.matches("xuat (ket qua|danh sach|cac cong ty)( vua loc| vua tra| tren)?( ra)? (excel|xlsx)")) {
+            return Optional.of(new ToolPlan(List.of(ToolStep.prepareExport("XLSX", detectScope(q), text)),
+                    "Xuất kết quả đã tra"));
+        }
+
         // Priority 1: Explicit unsupported/personal data source protection (accurate message per type!)
         DataSource dataSource = classifyDataSource(q, text);
         if (dataSource == DataSource.PERSONAL_FILES) {

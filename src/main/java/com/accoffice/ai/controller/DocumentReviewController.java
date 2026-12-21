@@ -1,6 +1,7 @@
 package com.accoffice.ai.controller;
 
 import com.accoffice.ai.rag.DocumentReviewService;
+import com.accoffice.ai.rag.AiPreferences;
 import com.accoffice.ai.rag.DocumentReviewService.*;
 import com.accoffice.common.response.ApiResponse;
 import com.accoffice.common.security.UserPrincipal;
@@ -17,7 +18,10 @@ import java.util.List;
 public class DocumentReviewController {
     private final DocumentReviewService service;
 
-    public DocumentReviewController(DocumentReviewService service) {
+    private final AiPreferences preferences;
+
+    public DocumentReviewController(DocumentReviewService service, AiPreferences preferences) {
+        this.preferences = preferences;
         this.service = service;
     }
 
@@ -49,6 +53,30 @@ public class DocumentReviewController {
     @DeleteMapping("/admin/ai/documents/{id}")
     public ApiResponse<Boolean> withdraw(@PathVariable long id, @RequestParam String version) {
         service.withdraw(id, version);
+        return ApiResponse.success(true);
+    }
+
+    @GetMapping("/ai/preferences")
+    public ApiResponse<AiPreferences.Settings> preferences(@AuthenticationPrincipal UserPrincipal user) {
+        return ApiResponse.success(preferences.settings(user.id()));
+    }
+
+    @PutMapping("/ai/preferences/excel")
+    public ApiResponse<Boolean> excel(@AuthenticationPrincipal UserPrincipal user, @RequestParam boolean enabled) {
+        preferences.excel(user.id(), enabled);
+        return ApiResponse.success(enabled);
+    }
+
+    @PutMapping("/ai/reminders/{id}")
+    public ApiResponse<Boolean> schedule(@AuthenticationPrincipal UserPrincipal user, @PathVariable long id,
+                                         @Valid @RequestBody AiPreferences.Schedule input) {
+        preferences.schedule(user.id(), id, input);
+        return ApiResponse.success(true);
+    }
+
+    @DeleteMapping("/ai/reminders/{id}")
+    public ApiResponse<Boolean> cancel(@AuthenticationPrincipal UserPrincipal user, @PathVariable long id) {
+        preferences.cancel(user.id(), id);
         return ApiResponse.success(true);
     }
 }

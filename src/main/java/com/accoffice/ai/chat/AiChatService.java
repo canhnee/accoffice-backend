@@ -5,6 +5,7 @@ import com.accoffice.ai.orchestrator.AiToolOrchestrator;
 import com.accoffice.einvoice.service.InvoiceAlbumService;
 import com.accoffice.ai.gateway.AiGatewayClient;
 import com.accoffice.ai.rag.AiKnowledgeService;
+import com.accoffice.ai.rag.AiPreferences;
 import com.accoffice.ai.usage.AiUsageService;
 import com.accoffice.ai.usage.AiCallBudget;
 import com.accoffice.common.exception.BusinessException;
@@ -43,6 +44,7 @@ public class AiChatService {
     private final BusinessLookup businessLookup;
     private final InvoiceAlbumService albums;
     private final AiToolOrchestrator orchestrator;
+    private final AiPreferences preferences;
     private static final class Running {
         final long userId; final AtomicBoolean stopped; volatile java.io.InputStream body;
         Running(long userId, AtomicBoolean stopped) { this.userId=userId; this.stopped=stopped; }
@@ -63,7 +65,8 @@ public class AiChatService {
     public AiChatService(JdbcClient db, AiGatewayClient gateway, AiKnowledgeService knowledge,
                          AiUsageService usage, AiProperties properties, ObjectMapper mapper,
                          PlatformTransactionManager manager, BusinessLookup businessLookup, InvoiceAlbumService albums,
-                         AiToolOrchestrator orchestrator) {
+                         AiToolOrchestrator orchestrator, AiPreferences preferences) {
+        this.preferences=preferences;
         this.albums=albums;
         this.orchestrator=orchestrator;
         this.transactions = new TransactionTemplate(manager);
@@ -146,6 +149,11 @@ public class AiChatService {
                     """).param(userId).param(input.conversationId()).query(String.class).optional().orElse("");
         }
         ChatRoute route = ChatRoute.choose(input, previous);
+        if (input.mode() == Mode.AUTO) {
+            String effective = preferences.exportQuestion(userId, input.content());
+            if (!effective.equals(input.content()) && orchestrator.canHandle(effective))
+                route = new ChatRoute(ChatRoute.Kind.WORKFLOW, effective);
+        }
         if (input.mode() == Mode.AUTO && route.kind() == ChatRoute.Kind.CHAT && text.matches("[1-5]")) {
             String prevAssistant = db.sql("SELECT content FROM ai_messages WHERE conversation_id=? AND role='ASSISTANT' AND status='COMPLETED' ORDER BY seq DESC LIMIT 1")
                     .param(input.conversationId()).query(String.class).optional().orElse("");
@@ -238,7 +246,7 @@ public class AiChatService {
                         userId,
                         input.conversationId(),
                         assistantId,
-                        question,
+                        route.code(),
                         stopped,
                         stepKind -> safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", stepKind)))
                 );

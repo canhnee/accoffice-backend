@@ -57,7 +57,7 @@ public class DocumentReviewService {
     }
 
     // Apply visibility before counting versions. A restricted source must not leak via an overlap warning.
-    private static final String VISIBLE = """
+    static final String VISIBLE = """
             SELECT s.id,s.title,s.active_version AS version,s.source_type,s.source_ref,
                    v.family,v.valid_from,v.valid_until,
                    (v.family IS NOT NULL AND count(*) OVER (PARTITION BY lower(v.family)) > 1) AS ambiguous

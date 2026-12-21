@@ -3,6 +3,7 @@ package com.accoffice.ai;
 import com.accoffice.ai.chat.AiChatService;
 import com.accoffice.ai.rag.AiKnowledgeService;
 import com.accoffice.ai.rag.DocumentReviewService;
+import com.accoffice.ai.rag.AiPreferences;
 import java.time.LocalDate;
 import com.accoffice.ai.usage.AiUsageService;
 import com.accoffice.ai.usage.AiQuotaPolicyService;
@@ -32,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.*;
         "BOOTSTRAP_ADMIN_PASSWORD=",
         // V13 requires pgvector; V15/V16 add immutable and transitive RAG provenance. Set
         // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:25}"
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:26}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -627,5 +628,39 @@ class AiCoreIntegrationTest {
         assertTrue(b.ambiguous());
         assertThrows(BusinessException.class, () -> review.review(userA,
                 new DocumentReviewService.Request(a.id(), a.version(), date, "Điều 2", true)));
+    }
+
+    @Autowired AiPreferences preferences;
+
+    @Test void excelDefaultOnlyForOptedInAccountAndImplicitFormat() {
+        String q = "Xuất kết quả vừa lọc";
+        preferences.excel(userA, true);
+        assertEquals(q, preferences.exportQuestion(userB,q));
+        assertEquals(q+" ra Excel", preferences.exportQuestion(userA,q));
+        assertTrue(com.accoffice.ai.orchestrator.AiToolIntentParser.parse(preferences.exportQuestion(userA,q)).isPresent());
+        assertEquals(q+" ra PDF", preferences.exportQuestion(userA,q+" ra PDF"));
+        preferences.excel(userA, false);
+        assertEquals(q, preferences.exportQuestion(userA,q));
+    }
+
+    @Test void reminderRequiresVerifiedDateAndOngoingAccess() {
+        var now = java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Ho_Chi_Minh"));
+        var today = now.toLocalDate();
+        var doc = approved("Ngày hết hiệu lực", today,today.plusDays(5));
+        var schedule = new AiPreferences.Schedule(doc.version(),doc.validUntil(),today.atStartOfDay());
+        assertThrows(BusinessException.class, () -> preferences.schedule(userA,doc.id(),
+                new AiPreferences.Schedule(doc.version(),today.plusDays(6),now)));
+        preferences.schedule(userA,doc.id(),schedule);
+        preferences.cancel(userB,doc.id());
+        assertTrue(preferences.settings(userB).reminders().isEmpty());
+        assertTrue(preferences.settings(userA).reminders().get(0).due());
+        preferences.cancel(userA,doc.id());
+        assertTrue(preferences.settings(userA).reminders().isEmpty());
+        preferences.schedule(userA,doc.id(),schedule);
+        review.approve(adminId, doc.id(),new DocumentReviewService.Approval(doc.version(),doc.family(),today,today.plusDays(6)));
+        assertTrue(preferences.settings(userA).reminders().isEmpty());
+        preferences.schedule(userA,doc.id(),new AiPreferences.Schedule(doc.version(),today.plusDays(6),now));
+        db.sql("UPDATE ai_knowledge_sources SET enabled=false WHERE id=?").param(doc.id()).update();
+        assertTrue(preferences.settings(userA).reminders().isEmpty());
     }
 }

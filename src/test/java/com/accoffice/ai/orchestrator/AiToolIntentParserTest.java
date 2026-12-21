@@ -66,6 +66,11 @@ class AiToolIntentParserTest {
 
     @Test
     void parsesStandaloneExportRequests() {
+        var previous = AiToolIntentParser.parse("Xuất kết quả vừa lọc ra Excel").orElseThrow();
+        assertEquals(1, previous.steps().size());
+        assertEquals(StepType.PREPARE_EXPORT, previous.steps().get(0).type());
+        assertEquals(ExportScope.FILTERED, previous.steps().get(0).exportScope());
+
         var auto = AiToolIntentParser.parse("Xuất Excel cho tôi").orElseThrow();
         assertEquals(1, auto.steps().size());
         assertEquals(StepType.PREPARE_EXPORT, auto.steps().get(0).type());

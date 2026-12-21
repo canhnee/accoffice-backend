@@ -76,7 +76,11 @@ class AiToolIntentParserTest {
             "Xuất danh sách hóa đơn ra Excel",
             "Xuất danh sách nhân viên ra Excel",
             "Xuất danh sách khách hàng ra Excel",
-            "Xuất bảng lương tháng 12 ra Excel"
+            "Xuất bảng lương tháng 12 ra Excel",
+            "Xuất danh sách nhân viên của các công ty ở Hà Nội ra Excel",
+            "Xuất danh sách hóa đơn của các công ty ở Hà Nội ra Excel",
+            "Xuất danh sách khách hàng của các doanh nghiệp ở Hà Nội ra Excel",
+            "Xuất bảng lương của các công ty đang hoạt động ra Excel"
     })
     void blocksUnsupportedOrPersonalSourcesNeverCallingBusinessLookupOrExport(String input) {
         var plan = AiToolIntentParser.parse(input).orElseThrow();

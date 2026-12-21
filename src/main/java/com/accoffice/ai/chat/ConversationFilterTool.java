@@ -227,7 +227,7 @@ public final class ConversationFilterTool {
     );
 
     private static final Pattern LOCATION_CLAUSE = Pattern.compile(
-            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+(.+?)(?=\\s+(?:ma|nhung|dang|con|ngung|tam ngung|da dong|da ngung|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi|loi tra cuu|that bai|loi)\\b|[?.!]|$)"
+            "\\b(?:o|tai(?!\\s+khoan\\b)|dia chi|thuoc|tinh|thanh pho)\\s+(.+?)(?=\\s+(?:ma|nhung|dang|con|ngung|tam ngung|da dong|da ngung|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi|loi tra cuu|that bai|loi)\\b|[?.!]|$)"
     );
     private static final Pattern EXPLICIT_DATE = Pattern.compile("\\b(\\d{1,2})/(\\d{1,2})(?:/(\\d{4}))?\\b");
     private static final Pattern ROOT_SET_PHRASE = Pattern.compile(

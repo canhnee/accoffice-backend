@@ -146,12 +146,28 @@ class AiWave3ExportIntegrationTest {
                 "Xuất danh sách các file cá nhân ra Excel",
                 "Xuất danh sách hóa đơn ra Excel",
                 "Xuất danh sách nhân viên ra Excel",
-                "Xuất danh sách khách hàng ra Excel"
+                "Xuất danh sách khách hàng ra Excel",
+                "Xuất danh sách nhân viên của các công ty ở Hà Nội ra Excel",
+                "Xuất danh sách hóa đơn của các công ty ở Hà Nội ra Excel",
+                "Xuất danh sách khách hàng của các doanh nghiệp ở Hà Nội ra Excel"
         )) {
             var res = orchestrator.executeIfApplicable(u1, conv, null, bad, new AtomicBoolean(), k -> {});
             assertTrue(res.handled());
             assertNull(res.exportPreview(), "Must NOT create preview for: " + bad);
         }
+        // Verify conversation snapshot state was NOT polluted by any BUSINESS_FILTERED row!
+        int filteredCount = db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=? AND result_type='BUSINESS_FILTERED'")
+                .param(conv).query(Integer.class).single();
+        assertEquals(0, filteredCount, "Rejected wrong-source requests must NOT write BUSINESS_FILTERED");
+        int exportCount = db.sql("SELECT count(*) FROM ai_exports WHERE conversation_id=?")
+                .param(conv).query(Integer.class).single();
+        assertEquals(0, exportCount, "Rejected wrong-source requests must NOT create ai_exports rows");
+
+        // Follow-up generic export MUST still see the untouched 5-row root snapshot!
+        var untouched = orchestrator.executeIfApplicable(u1, conv, null, "Xuất Excel cho tôi", new AtomicBoolean(), k -> {});
+        assertNotNull(untouched.exportPreview());
+        assertEquals("danh sách gốc", untouched.exportPreview().scopeLabel());
+        assertEquals(5, untouched.exportPreview().rowCount());
         // Personal files refusal message must NOT mention MST cá nhân
         var filesRes = orchestrator.executeIfApplicable(u1, conv, null, "Xuất danh sách các file cá nhân ra Excel", new AtomicBoolean(), k -> {});
         assertTrue(filesRes.markdown().contains("tệp cá nhân"));

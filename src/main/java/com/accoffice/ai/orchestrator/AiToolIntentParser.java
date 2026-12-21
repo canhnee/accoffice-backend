@@ -86,7 +86,10 @@ public final class AiToolIntentParser {
             "\\s*(?:,|;|\\n+|\\b(?:roi|sau do|tiep theo)\\b)\\s*"
     );
 
-    // Tokens allowed inside a bare standalone export of the previous business MST snapshot
+    // Filter syntax connector words (stripped only when paired with a parsed BusinessFilter)
+    private static final Pattern ALLOWED_FILTER_SYNTAX = Pattern.compile(
+            "\\b(?:loc|chi lay|chi xuat|chi|lay|o|tai(?!\\s+khoan\\b)|dia chi|thuoc|tinh|thanh pho|tp|khong o|khong tai|khong phai|khong thuoc|khong con|khong|tru|ngoai tru|loai tru|loai bo|bo qua|hoac|hay|nhung|ma|con|dang hoat dong|con hoat dong|hoat dong binh thuong|ngung hoat dong|tam ngung|da dong|nghi|giai the|trang thai|bi loi|loi tra cuu|khong tra duoc|khong tim thay|that bai|ma loi|loi|hn|hcm|tphcm|sai gon)\\b"
+    );
     private static final Pattern ALLOWED_STANDALONE_TOKENS = Pattern.compile(
             "\\b(?:danh sach goc|tap goc|ket qua loc|tap da loc|nhom vua loc|trong so do|so do|vua loc|da loc|vua tra|moi tra|da tra|vua tim|ket qua tren|du lieu tren|danh sach tren|bang tren|danh sach|tap|ket qua|du lieu|bang|toan bo|tat ca|ban dau|tu dau|ma so doanh nghiep|ma so thue|ma so dn|ma thue|doanh nghiep|cong ty|cty|dn|mst|cac|nhung|cua|tu|lai|nay|tren|do|cho|toi|minh|em|giup|voi|nhe|a|di|ngay|luon|hay|vui long|file|tep|excel|xlsx|bang tinh|trang tinh|ra|sang|thanh|vao|ve|xuat|tai|tao file|ket xuat|export|download|luu ra|roi|sau do|tiep theo|va)\\b"
     );
@@ -235,20 +238,37 @@ public final class AiToolIntentParser {
             return Optional.of(new ToolPlan(steps, "Tra cứu → Xuất Excel"));
         }
 
-        // Case 2: Filter + export over existing conversation business MST snapshot.
-        // Only apply when the user references business MST/companies OR prior result (no unknown domain noun!).
-        String filterCandidate = extractFilterCandidateForExistingSet(text);
-        if (filterCandidate != null && (dataSource == DataSource.BUSINESS_MST || EXPLICIT_PRIOR_REFERENCE.matcher(q).find())) {
-            ConversationFilterTool.BusinessFilter parsed = ConversationFilterTool.parseBusinessFilter(filterCandidate);
-            if (parsed != null) {
+        // Priority 1b: Validate the export TARGET noun phrase BEFORE ANY filter or execution branch!
+        // Prevents queries like "Xuất danh sách nhân viên của các công ty ở Hà Nội ra Excel"
+        // from entering FILTER_BUSINESS, writing BUSINESS_FILTERED, or previewing MST rows.
+        String preCheckFilter = extractFilterCandidateForExistingSet(text);
+        ConversationFilterTool.BusinessFilter preCheckParsed = preCheckFilter != null
+                ? ConversationFilterTool.parseBusinessFilter(preCheckFilter)
+                : null;
+        if (codes.isEmpty()) {
+            String unrecognizedTarget = extractUnrecognizedExportTarget(q, preCheckParsed);
+            if (!unrecognizedTarget.isBlank()) {
                 return Optional.of(new ToolPlan(
-                        List.of(
-                                ToolStep.filterBusiness(filterCandidate, requestedScope, filterCandidate),
-                                ToolStep.prepareExport("XLSX", ExportScope.FILTERED, text)
-                        ),
-                        "Lọc → Xuất Excel"
+                        List.of(ToolStep.unsupportedDataSource(
+                                "Hiện hệ thống chỉ hỗ trợ xuất Excel cho **danh sách doanh nghiệp (MST) đã tra cứu** trong cuộc trò chuyện này. Yêu cầu xuất **“"
+                                        + unrecognizedTarget + "”** chưa được hỗ trợ hoặc chưa rõ nguồn dữ liệu, nên hệ thống không tạo bản xem trước và không thay đổi dữ liệu hội thoại.",
+                                text
+                        )),
+                        "Nguồn dữ liệu chưa hỗ trợ hoặc chưa rõ"
                 ));
             }
+        }
+
+        // Case 2: Filter + export over existing conversation business MST snapshot.
+        // Only reached after export target validation confirmed no foreign dataset noun is present.
+        if (preCheckParsed != null && (dataSource == DataSource.BUSINESS_MST || EXPLICIT_PRIOR_REFERENCE.matcher(q).find())) {
+            return Optional.of(new ToolPlan(
+                    List.of(
+                            ToolStep.filterBusiness(preCheckFilter, requestedScope, preCheckFilter),
+                            ToolStep.prepareExport("XLSX", ExportScope.FILTERED, text)
+                    ),
+                    "Lọc → Xuất Excel"
+            ));
         }
 
         // Safety invariant: NEVER silently drop a filter condition and export a wider dataset
@@ -259,20 +279,6 @@ public final class AiToolIntentParser {
                             text
                     )),
                     "Làm rõ điều kiện lọc"
-            ));
-        }
-
-        // Case 3: Standalone export allowlist check!
-        // Only inherit the previous conversation's business MST snapshot if NO unrecognized dataset phrase remains.
-        String unrecognizedTarget = extractUnrecognizedExportTarget(q);
-        if (!unrecognizedTarget.isBlank()) {
-            return Optional.of(new ToolPlan(
-                    List.of(ToolStep.unsupportedDataSource(
-                            "Hiện hệ thống chỉ hỗ trợ xuất Excel cho **danh sách doanh nghiệp (MST) đã tra cứu** trong cuộc trò chuyện này. Yêu cầu xuất **“"
-                                    + unrecognizedTarget + "”** chưa được hỗ trợ hoặc chưa rõ nguồn dữ liệu, nên hệ thống không tự ý xuất lại danh sách MST cũ.",
-                            text
-                    )),
-                    "Nguồn dữ liệu chưa hỗ trợ hoặc chưa rõ"
             ));
         }
 
@@ -289,17 +295,34 @@ public final class AiToolIntentParser {
     }
 
     /**
-     * Returns any unrecognized noun phrase left over after stripping allowed export verbs,
-     * format words, polite fillers, explicit prior-result references, and business MST terms.
-     * Example:
-     * - "xuat excel cho toi" -> "" (allowed!)
-     * - "xuat danh sach goc ra excel" -> "" (allowed!)
-     * - "xuat danh sach hoa don ra excel" -> "hoa don" (blocked!)
-     * - "xuat danh sach nhan vien ra excel" -> "nhan vien" (blocked!)
-     * - "xuat danh sach khach hang ra excel" -> "khach hang" (blocked!)
+     * Returns any unrecognized noun phrase left over after stripping:
+     * 1. Allowed export verbs, format words, polite fillers, explicit prior-result references, and business MST terms.
+     * 2. When a BusinessFilter was parsed, the actual parsed location keys / status keys / filter syntax connectors.
+     *
+     * Examples:
+     * - "xuat danh sach nhan vien cua cac cong ty o ha noi ra excel" -> "nhan vien" (BLOCKED before filtering!)
+     * - "xuat danh sach hoa don cua cac cong ty o ha noi ra excel" -> "hoa don" (BLOCKED before filtering!)
+     * - "xuat danh sach khach hang cua cac doanh nghiep o ha noi ra excel" -> "khach hang" (BLOCKED before filtering!)
+     * - "xuat cac cong ty o ha noi ra excel" -> "" (ALLOWED!)
+     * - "tu danh sach goc, loc cong ty o ha noi roi xuat excel" -> "" (ALLOWED!)
+     * - "trong so do chi lay cong ty dang hoat dong roi xuat excel" -> "" (ALLOWED!)
      */
-    private static String extractUnrecognizedExportTarget(String folded) {
-        String s = ALLOWED_STANDALONE_TOKENS.matcher(folded).replaceAll(" ");
+    private static String extractUnrecognizedExportTarget(String folded, ConversationFilterTool.BusinessFilter parsedFilter) {
+        String s = folded;
+        if (parsedFilter != null) {
+            for (String key : parsedFilter.includeAddressKeys()) {
+                if (key != null && !key.isBlank()) {
+                    s = s.replaceAll("\\b" + Pattern.quote(AiKnowledgeService.fold(key)) + "\\b", " ");
+                }
+            }
+            for (String key : parsedFilter.excludeAddressKeys()) {
+                if (key != null && !key.isBlank()) {
+                    s = s.replaceAll("\\b" + Pattern.quote(AiKnowledgeService.fold(key)) + "\\b", " ");
+                }
+            }
+            s = ALLOWED_FILTER_SYNTAX.matcher(s).replaceAll(" ");
+        }
+        s = ALLOWED_STANDALONE_TOKENS.matcher(s).replaceAll(" ");
         s = s.replaceAll("[,;:.!?()\\[\\]\"']+", " ").replaceAll("\\s+", " ").strip();
         return s;
     }

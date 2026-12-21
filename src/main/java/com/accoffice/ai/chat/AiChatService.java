@@ -548,12 +548,12 @@ public class AiChatService {
         var todayVn = java.time.LocalDate.now(ConversationFilterTool.VN_ZONE);
         var criteria = ConversationFilterTool.parsePersonalFileCriteria(question, todayVn);
         if (criteria.invalidDateRaw() != null) {
-            return "Ngày **" + criteria.invalidDateRaw() + "** không hợp lệ. Vui lòng nhập đúng ngày theo định dạng `dd/MM/yyyy` (ví dụ `21/12/2026`).";
+            return "Ngày hoặc khoảng ngày **" + criteria.invalidDateRaw() + "** không hợp lệ. Vui lòng nhập đúng ngày theo định dạng `dd/MM/yyyy` (ví dụ `21/12/2026` hoặc `từ 01/12/2026 đến 21/12/2026`).";
         }
         if (!criteria.unsupportedCriteria().isEmpty()) {
             return "Hiện mình chưa hỗ trợ lọc thống kê tệp cá nhân theo điều kiện: **"
                     + String.join(", ", criteria.unsupportedCriteria())
-                    + "**.\n\nBạn có thể hỏi theo ngày tải lên (`hôm nay`, `hôm qua`, `tuần này`, `tháng này` hoặc `dd/MM/yyyy`) và loại tệp (`PDF`, `Word`, `Excel`, `ảnh`, `tệp nén`), hoặc mở [Tệp của tôi](/library?tool=personal) để lọc trực tiếp.";
+                    + "**.\n\nBạn có thể hỏi theo ngày/khoảng ngày tải lên (`hôm nay`, `hôm qua`, `tuần này`, `tháng này`, `dd/MM/yyyy`, `từ dd/MM đến dd/MM`) và một hoặc nhiều loại tệp (`PDF`, `Word`, `Excel`, `ảnh`, `tệp nén`, `MP4/video`, `âm thanh`, `PowerPoint`, `TXT/MD`), hoặc mở [Tệp của tôi](/library?tool=personal) để lọc trực tiếp.";
         }
         if (!criteria.filtered()) {
             // Count file records across folders, not versions, uploads or shared files.
@@ -568,10 +568,10 @@ public class AiChatService {
                     + "\n\nĐếm riêng: " + rs.getLong("temporary") + " tệp tạm và " + rs.getLong("trash") + " tệp trong thùng rác."
                     ).single();
         }
-        String typeCond = ConversationFilterTool.fileTypeSqlCondition(criteria.fileType());
+        String typeCond = ConversationFilterTool.fileTypesSqlCondition(criteria.fileTypes());
         var nowVn = java.time.OffsetDateTime.now(ConversationFilterTool.VN_ZONE)
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
-        String typeDesc = criteria.fileTypeLabel() == null ? "tệp" : "tệp " + criteria.fileTypeLabel();
+        String typeDesc = criteria.describeTypes();
         String dateDesc = criteria.dateLabel() == null ? "mọi thời điểm" : criteria.dateLabel();
 
         long count;
@@ -693,25 +693,58 @@ public class AiChatService {
     }
 
     private void saveBusinessResults(long userId, UUID conversationId, List<ConversationFilterTool.BusinessRow> rows) {
+        saveBusinessSnapshot(userId, conversationId, "BUSINESS_LOOKUP", "VietQR / bộ nhớ đệm 24 giờ",
+                Map.of("scope", "ROOT", "label", "danh sách gốc"), rows, null);
+    }
+
+    private void saveBusinessSnapshot(long userId, UUID conversationId, String resultType, String source,
+                                      Map<String, Object> filterMeta, List<ConversationFilterTool.BusinessRow> rows,
+                                      OffsetDateTime expiresAt) {
         try {
             String rowsJson = mapper.writeValueAsString(rows);
-            db.sql("""
-                    INSERT INTO ai_conversation_results(id, conversation_id, user_id, result_type, source, filter_json, rows_json, expires_at)
-                    VALUES (?, ?, ?, 'BUSINESS_LOOKUP', 'VietQR / bộ nhớ đệm 24 giờ', '{}'::jsonb, ?::jsonb, now() + interval '24 hours')
-                    """).param(UUID.randomUUID()).param(conversationId).param(userId).param(rowsJson).update();
+            String filterJson = mapper.writeValueAsString(filterMeta);
+            if (expiresAt == null) {
+                db.sql("""
+                        INSERT INTO ai_conversation_results(id, conversation_id, user_id, result_type, source, filter_json, rows_json, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, clock_timestamp(), clock_timestamp() + interval '24 hours')
+                        """).param(UUID.randomUUID()).param(conversationId).param(userId)
+                        .param(resultType).param(source).param(filterJson).param(rowsJson).update();
+            } else {
+                db.sql("""
+                        INSERT INTO ai_conversation_results(id, conversation_id, user_id, result_type, source, filter_json, rows_json, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, clock_timestamp(), ?)
+                        """).param(UUID.randomUUID()).param(conversationId).param(userId)
+                        .param(resultType).param(source).param(filterJson).param(rowsJson).param(expiresAt).update();
+            }
         } catch (Exception ignored) { /* Do not break lookup response if structured snapshot fails. */ }
     }
 
     private String filterBusinessResults(long userId, UUID conversationId, String question) {
+        var filter = ConversationFilterTool.parseBusinessFilter(question);
+        if (filter == null) {
+            return "Bạn muốn lọc danh sách doanh nghiệp vừa tra theo tiêu chí nào? Ví dụ: “ở Hà Nội”, “ở Hà Nội hoặc Đà Nẵng”, “đang hoạt động” hoặc “mã lỗi”.";
+        }
+        if (!filter.unsupportedCriteria().isEmpty()) {
+            return "Hiện mình chưa hỗ trợ lọc danh sách doanh nghiệp theo điều kiện: **"
+                    + String.join(", ", filter.unsupportedCriteria())
+                    + "**.\n\nBạn có thể lọc theo địa chỉ (một hoặc nhiều tỉnh/thành phố), trạng thái hoạt động (`đang hoạt động`, `ngừng hoạt động`) hoặc `mã lỗi`.";
+        }
+
+        String typeClause = filter.useRootSet()
+                ? "result_type='BUSINESS_LOOKUP'"
+                : "result_type IN ('BUSINESS_LOOKUP','BUSINESS_FILTERED')";
         var latest = db.sql("""
-                SELECT source, rows_json::text AS rows_text, created_at, expires_at
+                SELECT result_type, source, rows_json::text AS rows_text, filter_json::text AS filter_text, created_at, expires_at
                 FROM ai_conversation_results
-                WHERE conversation_id=? AND user_id=? AND result_type='BUSINESS_LOOKUP'
-                ORDER BY created_at DESC LIMIT 1
+                WHERE conversation_id=? AND user_id=? AND """ + " " + typeClause + """
+                
+                ORDER BY created_at DESC, (result_type='BUSINESS_FILTERED') DESC LIMIT 1
                 """).param(conversationId).param(userId)
                 .query((rs, n) -> new Object[]{
+                        rs.getString("result_type"),
                         rs.getString("source"),
                         rs.getString("rows_text"),
+                        rs.getString("filter_text"),
                         rs.getObject("created_at", OffsetDateTime.class),
                         rs.getObject("expires_at", OffsetDateTime.class)
                 }).optional();
@@ -720,65 +753,138 @@ public class AiChatService {
                     + ChatRoute.MAX_BUSINESS_CODES + " mã) để mình tra trước nhé.";
         }
         Object[] snap = latest.get();
-        OffsetDateTime expiresAt = (OffsetDateTime) snap[3];
+        String snapType = (String) snap[0];
+        String snapSource = (String) snap[1];
+        OffsetDateTime createdAt = (OffsetDateTime) snap[4];
+        OffsetDateTime expiresAt = (OffsetDateTime) snap[5];
         if (expiresAt.isBefore(OffsetDateTime.now())) {
             return "Kết quả tra cứu MST trước đó đã hết hạn. Bạn vui lòng gửi lại danh sách MST để mình tra mới nhé.";
         }
-        var filter = ConversationFilterTool.parseBusinessFilter(question);
-        if (filter == null) {
-            return "Bạn muốn lọc danh sách doanh nghiệp vừa tra theo tiêu chí nào? Ví dụ: “ở Hà Nội”, “ở TP.HCM”, “đang hoạt động” hoặc “mã lỗi”.";
-        }
-        if (!filter.unsupportedCriteria().isEmpty()) {
-            return "Hiện mình chưa hỗ trợ lọc danh sách doanh nghiệp theo điều kiện: **"
-                    + String.join(", ", filter.unsupportedCriteria())
-                    + "**.\n\nBạn có thể lọc theo địa chỉ (tỉnh/thành phố), trạng thái hoạt động (`đang hoạt động`, `ngừng hoạt động`) hoặc `mã lỗi`.";
-        }
+
         List<ConversationFilterTool.BusinessRow> rows;
         try {
-            rows = mapper.readValue((String) snap[1],
+            rows = mapper.readValue((String) snap[2],
                     mapper.getTypeFactory().constructCollectionType(List.class, ConversationFilterTool.BusinessRow.class));
         } catch (Exception ex) {
             return "Không đọc được dữ liệu kết quả tra cứu trước đó. Bạn vui lòng gửi lại danh sách MST.";
         }
+
         var okRows = rows.stream().filter(ConversationFilterTool.BusinessRow::ok).toList();
         var errorRows = rows.stream().filter(r -> !r.ok()).toList();
-        var matched = filter.onlyErrors() && filter.addressKey() == null && filter.statusKey() == null
-                ? errorRows
-                : okRows.stream().filter(r -> {
-                    boolean okAddr = filter.addressKey() == null || ConversationFilterTool.matchesLocation(r, filter.addressKey());
-                    boolean okStatus = filter.statusKey() == null || AiKnowledgeService.fold(r.status()).contains(filter.statusKey());
-                    return okAddr && okStatus;
-                }).toList();
-        OffsetDateTime createdAt = (OffsetDateTime) snap[2];
         String timeVn = createdAt.atZoneSameInstant(ConversationFilterTool.VN_ZONE)
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
+        String scopeLabel = "BUSINESS_FILTERED".equals(snapType) ? "tập kết quả đã lọc trước đó" : "danh sách gốc";
 
-        StringBuilder out = new StringBuilder();
-        if (filter.onlyErrors() && filter.addressKey() == null && filter.statusKey() == null) {
-            out.append("Có **").append(errorRows.size()).append("/").append(rows.size()).append(" mã** tra cứu lỗi trước đó:\n");
-        } else {
-            out.append("Có **").append(matched.size()).append("/").append(okRows.size())
-                    .append(" doanh nghiệp tra thành công** khớp tiêu chí **").append(filter.describe()).append("**:\n");
-        }
-        if (matched.isEmpty()) {
-            out.append("- Không có dòng nào khớp tiêu chí này.\n");
-        } else {
-            for (var r : matched) {
-                if (r.ok()) {
-                    out.append("- **").append(r.mst()).append("** · ").append(r.name())
-                            .append(" — ").append(r.address().isBlank() ? "Chưa có địa chỉ" : r.address()).append("\n");
-                } else {
-                    out.append("- **").append(r.mst()).append("** — Lỗi: ").append(r.error()).append("\n");
+        // Error-only query combined with location/status: NEVER return successful companies as errors!
+        if (filter.onlyErrors()) {
+            if (filter.hasLocationFilter() || filter.hasStatusFilter()) {
+                if (errorRows.isEmpty()) {
+                    return "Không có mã lỗi nào trong " + scopeLabel + " để kiểm tra theo tiêu chí **" + filter.describe() + "**.\n\n"
+                            + "- Nguồn: " + snapSource + " · Thời điểm: " + timeVn + " (giờ Việt Nam).";
+                }
+                List<String> missingMeta = new ArrayList<>();
+                List<ConversationFilterTool.BusinessRow> matchedErrors = new ArrayList<>();
+                for (var r : errorRows) {
+                    boolean missingAddr = filter.hasLocationFilter() && (r.address() == null || r.address().isBlank());
+                    boolean missingStatus = filter.hasStatusFilter() && (r.status() == null || r.status().isBlank());
+                    if (missingAddr || missingStatus) {
+                        missingMeta.add(r.mst());
+                    } else {
+                        boolean okAddr = !filter.hasLocationFilter() || ConversationFilterTool.matchesAnyLocation(r, filter.addressKeys());
+                        boolean okStatus = !filter.hasStatusFilter() || AiKnowledgeService.fold(r.status()).contains(filter.statusKey());
+                        if (okAddr && okStatus) matchedErrors.add(r);
+                    }
+                }
+                StringBuilder errOut = new StringBuilder();
+                if (!matchedErrors.isEmpty()) {
+                    errOut.append("Có **").append(matchedErrors.size()).append("/").append(errorRows.size())
+                            .append(" mã lỗi** khớp tiêu chí **").append(filter.describe()).append("**:\n");
+                    for (var r : matchedErrors) {
+                        errOut.append("- **").append(r.mst()).append("** — Lỗi: ").append(r.error()).append("\n");
+                    }
+                }
+                if (!missingMeta.isEmpty()) {
+                    errOut.append("**Thiếu dữ liệu để lọc mã lỗi:** Có **").append(missingMeta.size())
+                            .append(" mã tra cứu lỗi** (").append(String.join(", ", missingMeta))
+                            .append(") nhưng **thiếu dữ liệu ")
+                            .append(filter.hasLocationFilter() && filter.hasStatusFilter() ? "địa chỉ/trạng thái"
+                                    : filter.hasLocationFilter() ? "địa chỉ" : "trạng thái")
+                            .append("** nên không thể xác định mã lỗi có khớp tiêu chí **").append(filter.describe())
+                            .append("** hay không. Không tính các doanh nghiệp tra thành công vào kết quả mã lỗi.\n");
+                }
+                if (matchedErrors.isEmpty() && missingMeta.isEmpty()) {
+                    errOut.append("Không có mã lỗi nào khớp tiêu chí **").append(filter.describe()).append("**.\n");
+                }
+                errOut.append("\n- Phạm vi: ").append(scopeLabel).append(" · Nguồn: ").append(snapSource)
+                        .append(" · Thời điểm: ").append(timeVn).append(" (giờ Việt Nam).");
+                return errOut.toString().strip();
+            }
+
+            StringBuilder errOut = new StringBuilder();
+            errOut.append("Có **").append(errorRows.size()).append("/").append(rows.size()).append(" mã** tra cứu lỗi trong ").append(scopeLabel).append(":\n");
+            if (errorRows.isEmpty()) {
+                errOut.append("- Không có mã lỗi nào.\n");
+            } else {
+                for (var r : errorRows) {
+                    errOut.append("- **").append(r.mst()).append("** — Lỗi: ").append(r.error()).append("\n");
                 }
             }
+            errOut.append("\n- Nguồn: ").append(snapSource).append(" · Thời điểm: ").append(timeVn).append(" (giờ Việt Nam).");
+            return errOut.toString().strip();
         }
-        if (!(filter.onlyErrors() && filter.addressKey() == null && filter.statusKey() == null) && !errorRows.isEmpty()) {
-            out.append("\n**Lưu ý mã lỗi (").append(errorRows.size()).append("):** ");
-            out.append(String.join("; ", errorRows.stream()
-                    .map(r -> r.mst() + " (" + (r.error().isBlank() ? "không tra được" : r.error()) + ")").toList()));
-            out.append("\n");
+
+        // Standard filtering over okRows with explicit missing-field tracking
+        List<ConversationFilterTool.BusinessRow> matched = new ArrayList<>();
+        List<String> missingFields = new ArrayList<>();
+        for (var r : okRows) {
+            boolean missingAddr = filter.hasLocationFilter() && (r.address() == null || r.address().isBlank());
+            boolean missingStatus = filter.hasStatusFilter() && (r.status() == null || r.status().isBlank());
+            boolean okAddr = !filter.hasLocationFilter() || (!missingAddr && ConversationFilterTool.matchesAnyLocation(r, filter.addressKeys()));
+            boolean okStatus = !filter.hasStatusFilter() || (!missingStatus && AiKnowledgeService.fold(r.status()).contains(filter.statusKey()));
+            if (okAddr && okStatus) {
+                matched.add(r);
+            } else if ((filter.hasLocationFilter() && missingAddr && (!filter.hasStatusFilter() || okStatus))
+                    || (filter.hasStatusFilter() && missingStatus && (!filter.hasLocationFilter() || okAddr))) {
+                missingFields.add(r.mst());
+            }
         }
-        out.append("\n- Nguồn: ").append(snap[0]).append(" · Thời điểm tra: ").append(timeVn).append(" (giờ Việt Nam).");
+
+        // Persist filtered subset (keeping error rows for transparency) so follow-ups refine THIS subset.
+        List<ConversationFilterTool.BusinessRow> nextRows = new ArrayList<>(matched);
+        nextRows.addAll(errorRows);
+        saveBusinessSnapshot(userId, conversationId, "BUSINESS_FILTERED", snapSource,
+                Map.of("scope", "FILTERED", "criteria", filter.describe()), nextRows, expiresAt);
+
+        StringBuilder out = new StringBuilder();
+        out.append("Có **").append(matched.size()).append("/").append(okRows.size())
+                .append(" doanh nghiệp tra thành công** khớp tiêu chí **").append(filter.describe())
+                .append("** (từ ").append(scopeLabel).append("):\n");
+        if (matched.isEmpty()) {
+            out.append("- Không có doanh nghiệp nào khớp tiêu chí này.\n");
+        } else {
+            for (var r : matched) {
+                out.append("- **").append(r.mst()).append("** · ").append(r.name())
+                        .append(" — ").append(r.address().isBlank() ? "Chưa có địa chỉ" : r.address())
+                        .append(r.status().isBlank() ? " (thiếu trạng thái)" : " · " + r.status())
+                        .append("\n");
+            }
+        }
+        if (!missingFields.isEmpty()) {
+            out.append("\n**Thiếu dữ liệu (").append(missingFields.size()).append("):** ")
+                    .append(String.join(", ", missingFields))
+                    .append(" chưa có đủ thông tin ")
+                    .append(filter.hasLocationFilter() && filter.hasStatusFilter() ? "địa chỉ/trạng thái"
+                            : filter.hasLocationFilter() ? "địa chỉ" : "trạng thái")
+                    .append(" nên chưa được tính là khớp.\n");
+        }
+        if (!errorRows.isEmpty()) {
+            out.append("\n**Lưu ý mã lỗi (").append(errorRows.size()).append("):** ")
+                    .append(String.join("; ", errorRows.stream()
+                            .map(r -> r.mst() + " (" + (r.error().isBlank() ? "không tra được" : r.error()) + ")").toList()))
+                    .append("\n");
+        }
+        out.append("\n- Nguồn: ").append(snapSource).append(" · Thời điểm: ").append(timeVn)
+                .append(" (giờ Việt Nam). Bạn có thể hỏi tiếp “Trong số đó…” để lọc tiếp trên tập kết quả này.");
         return out.toString().strip();
     }
 

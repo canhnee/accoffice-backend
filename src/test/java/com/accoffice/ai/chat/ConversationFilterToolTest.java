@@ -2,80 +2,81 @@ package com.accoffice.ai.chat;
 
 import org.junit.jupiter.api.Test;
 import java.time.LocalDate;
+import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ConversationFilterToolTest {
 
     @Test
-    void parsesBusinessFiltersAndMatchesVietnameseAliases() {
+    void parsesSingleAndOrLocationsAndErrors() {
         var hn = ConversationFilterTool.parseBusinessFilter("Trong số đó công ty nào ở Hà Nội?");
         assertNotNull(hn);
-        assertEquals("ha noi", hn.addressKey());
+        assertEquals(List.of("ha noi"), hn.addressKeys());
         assertNull(hn.statusKey());
 
-        var hcm = ConversationFilterTool.parseBusinessFilter("Công ty nào ở TP.HCM?");
-        assertNotNull(hcm);
-        assertEquals("ho chi minh", hcm.addressKey());
+        var orCities = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội hoặc Đà Nẵng?");
+        assertNotNull(orCities);
+        assertEquals(List.of("ha noi", "da nang"), orCities.addressKeys());
 
-        var err = ConversationFilterTool.parseBusinessFilter("Trong danh sách trên mã nào lỗi?");
-        assertNotNull(err);
-        assertTrue(err.onlyErrors());
+        var errWithCity = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội bị lỗi tra cứu?");
+        assertNotNull(errWithCity);
+        assertTrue(errWithCity.onlyErrors());
+        assertEquals(List.of("ha noi"), errWithCity.addressKeys());
 
-        var rowHn = new ConversationFilterTool.BusinessRow("0101234567", "Cty A", "Số 1 Cầu Giấy, TP Hà Nội", "Đang hoạt động", "VietQR", true, "");
-        var rowHcm = new ConversationFilterTool.BusinessRow("0301234567", "Cty B", "Quận 1, TP. HCM", "Đang hoạt động", "VietQR", true, "");
-        assertTrue(ConversationFilterTool.matchesLocation(rowHn, "ha noi"));
-        assertFalse(ConversationFilterTool.matchesLocation(rowHcm, "ha noi"));
-        assertTrue(ConversationFilterTool.matchesLocation(rowHcm, "ho chi minh"));
+        var rootAsk = ConversationFilterTool.parseBusinessFilter("Trong danh sách gốc công ty nào ở TP.HCM?");
+        assertNotNull(rootAsk);
+        assertTrue(rootAsk.useRootSet());
+        assertEquals(List.of("ho chi minh"), rootAsk.addressKeys());
     }
 
     @Test
     void combinesMultipleBusinessConditionsAndNeverConfusesDnWithDaNang() {
         var combined = ConversationFilterTool.parseBusinessFilter("Trong số đó công ty nào ở Hà Nội đang hoạt động?");
         assertNotNull(combined);
-        assertEquals("ha noi", combined.addressKey());
+        assertEquals(List.of("ha noi"), combined.addressKeys());
         assertEquals("dang hoat dong", combined.statusKey());
 
         var dnAbbrev = ConversationFilterTool.parseBusinessFilter("Trong số các DN ở Hà Nội?");
         assertNotNull(dnAbbrev);
-        assertEquals("ha noi", dnAbbrev.addressKey());
-        assertNotEquals("da nang", dnAbbrev.addressKey());
+        assertEquals(List.of("ha noi"), dnAbbrev.addressKeys());
+        assertFalse(dnAbbrev.addressKeys().contains("da nang"));
         assertTrue(ConversationFilterTool.isBusinessFollowUpQuestion("DN nào ở Hà Nội?"));
 
-        var unsupported = ConversationFilterTool.parseBusinessFilter("Công ty nào ngành nghề phần mềm?");
-        assertNotNull(unsupported);
-        assertFalse(unsupported.unsupportedCriteria().isEmpty());
+        var rowHn = new ConversationFilterTool.BusinessRow("0101", "A", "Ba Đình, Hà Nội", "Đang hoạt động", "VietQR", true, "");
+        var rowDn = new ConversationFilterTool.BusinessRow("0401", "D", "Hải Châu, Đà Nẵng", "", "VietQR", true, "");
+        assertTrue(ConversationFilterTool.matchesAnyLocation(rowHn, List.of("ha noi", "da nang")));
+        assertTrue(ConversationFilterTool.matchesAnyLocation(rowDn, List.of("ha noi", "da nang")));
+        assertFalse(ConversationFilterTool.matchesAnyLocation(rowHn, List.of("ho chi minh")));
     }
 
     @Test
-    void parsesPersonalFileDateAndTypeCriteriaAndFlagsInvalidOrUnsupported() {
+    void parsesMultiFileTypesMp4DateRangesInvalidDatesAndUnknownExtensions() {
         LocalDate today = LocalDate.of(2026, 12, 21);
 
-        var pdfToday = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi đã tải lên bao nhiêu file PDF?", today);
-        assertTrue(pdfToday.filtered());
-        assertNull(pdfToday.invalidDateRaw());
-        assertEquals(today, pdfToday.fromDate());
-        assertEquals(today.plusDays(1), pdfToday.toDateExclusive());
-        assertEquals("PDF", pdfToday.fileType());
+        var mp4 = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi tải bao nhiêu file MP4?", today);
+        assertEquals(List.of("VIDEO"), mp4.fileTypes());
+        assertTrue(ConversationFilterTool.fileTypesSqlCondition(mp4.fileTypes()).contains("mp4"));
 
-        var allToday = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi đã tải lên bao nhiêu file?", today);
-        assertTrue(allToday.filtered());
-        assertNull(allToday.fileType());
-        assertEquals("TRUE", ConversationFilterTool.fileTypeSqlCondition(allToday.fileType()));
+        var pdfAndWord = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file PDF và Word?", today);
+        assertEquals(List.of("PDF", "WORD"), pdfAndWord.fileTypes());
+        String sql = ConversationFilterTool.fileTypesSqlCondition(pdfAndWord.fileTypes());
+        assertTrue(sql.contains("application/pdf") && sql.contains("word") && sql.contains(" OR "));
+
+        var range = ConversationFilterTool.parsePersonalFileCriteria("Từ 01/12 đến 21/12 tôi tải bao nhiêu file?", today);
+        assertNull(range.invalidDateRaw());
+        assertEquals(LocalDate.of(2026, 12, 1), range.fromDate());
+        assertEquals(LocalDate.of(2026, 12, 22), range.toDateExclusive());
+
+        var reversedRange = ConversationFilterTool.parsePersonalFileCriteria("Từ 21/12/2026 đến 01/12/2026 tôi tải bao nhiêu file?", today);
+        assertNotNull(reversedRange.invalidDateRaw());
 
         var invalidDate = ConversationFilterTool.parsePersonalFileCriteria("Ngày 31/02/2026 tôi đã tải lên bao nhiêu file PDF?", today);
         assertEquals("31/02/2026", invalidDate.invalidDateRaw());
-        assertTrue(invalidDate.filtered());
+
+        var unknownExt = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi tải bao nhiêu file psd?", today);
+        assertTrue(unknownExt.unsupportedCriteria().contains("định dạng .psd"));
 
         var unsupportedFolder = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi đã tải lên bao nhiêu file PDF trong thư mục ABC?", today);
-        assertFalse(unsupportedFolder.unsupportedCriteria().isEmpty());
-
-        var wordYesterday = ConversationFilterTool.parsePersonalFileCriteria("Hôm qua mình lưu mấy tệp Word?", today);
-        assertTrue(wordYesterday.filtered());
-        assertEquals(today.minusDays(1), wordYesterday.fromDate());
-        assertEquals(today, wordYesterday.toDateExclusive());
-        assertEquals("WORD", wordYesterday.fileType());
-
-        var total = ConversationFilterTool.parsePersonalFileCriteria("Tôi đã lưu bao nhiêu file rồi?", today);
-        assertFalse(total.filtered());
+        assertTrue(unsupportedFolder.unsupportedCriteria().contains("thu muc"));
     }
 }

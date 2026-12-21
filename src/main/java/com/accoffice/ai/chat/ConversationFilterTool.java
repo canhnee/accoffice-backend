@@ -9,8 +9,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Deterministic local parsers and formatters for Wave 2 (D2.1 business follow-up filter
- * and D2.2 personal file statistics by Vietnam upload date and file type).
+ * Deterministic local parsers and formatters for Wave 2:
+ * - D2.1: Multi-condition business filters (AND/OR addresses, status, errors, missing-data reporting)
+ * - D2.2: Personal file statistics (date ranges, multi file types, invalid dates, unsupported criteria)
  */
 public final class ConversationFilterTool {
     public static final ZoneId VN_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
@@ -28,21 +29,32 @@ public final class ConversationFilterTool {
 
     public record BusinessFilter(
             boolean onlyErrors,
-            String addressKey,
-            String addressLabel,
+            boolean useRootSet,
+            List<String> addressKeys,
+            List<String> addressLabels,
             String statusKey,
             String statusLabel,
             List<String> unsupportedCriteria
     ) {
+        public boolean hasLocationFilter() {
+            return addressKeys != null && !addressKeys.isEmpty();
+        }
+
+        public boolean hasStatusFilter() {
+            return statusKey != null && !statusKey.isBlank();
+        }
+
         public boolean hasAnySupportedCondition() {
-            return onlyErrors || addressKey != null || statusKey != null;
+            return onlyErrors || hasLocationFilter() || hasStatusFilter();
         }
 
         public String describe() {
             List<String> parts = new ArrayList<>();
             if (onlyErrors) parts.add("mã tra cứu lỗi");
-            if (addressLabel != null) parts.add(addressLabel);
-            if (statusLabel != null) parts.add(statusLabel);
+            if (hasLocationFilter()) {
+                parts.add("địa chỉ tại " + String.join(" hoặc ", addressLabels));
+            }
+            if (hasStatusFilter()) parts.add(statusLabel);
             return String.join(" và ", parts);
         }
     }
@@ -52,11 +64,20 @@ public final class ConversationFilterTool {
             LocalDate fromDate,
             LocalDate toDateExclusive,
             String dateLabel,
-            String fileType,
-            String fileTypeLabel,
+            List<String> fileTypes,
+            List<String> fileTypeLabels,
             String invalidDateRaw,
             List<String> unsupportedCriteria
-    ) {}
+    ) {
+        public boolean hasFileTypeFilter() {
+            return fileTypes != null && !fileTypes.isEmpty();
+        }
+
+        public String describeTypes() {
+            if (!hasFileTypeFilter()) return "tệp";
+            return "tệp " + String.join(" / ", fileTypeLabels);
+        }
+    }
 
     // Never include ambiguous business abbreviations like "dn" (doanh nghiệp) as a city alias.
     private static final Map<String, List<String>> CITY_ALIASES = new LinkedHashMap<>();
@@ -84,23 +105,58 @@ public final class ConversationFilterTool {
             "can tho", "Cần Thơ"
     );
 
+    private record FileTypeRule(String code, String label, Pattern pattern, String sql) {}
+
+    private static final List<FileTypeRule> FILE_TYPE_RULES = List.of(
+            new FileTypeRule("PDF", "PDF", Pattern.compile("\\bpdf\\b"),
+                    "(LOWER(mime) = 'application/pdf' OR LOWER(name) LIKE '%.pdf')"),
+            new FileTypeRule("WORD", "Word", Pattern.compile("\\b(word|docx|doc)\\b"),
+                    "(LOWER(mime) LIKE '%word%' OR LOWER(name) LIKE '%.doc' OR LOWER(name) LIKE '%.docx')"),
+            new FileTypeRule("EXCEL", "Excel", Pattern.compile("\\b(excel|xlsx|xls|csv)\\b"),
+                    "(LOWER(mime) LIKE '%spreadsheet%' OR LOWER(mime) LIKE '%excel%' OR LOWER(mime) = 'text/csv' OR LOWER(name) LIKE '%.xls' OR LOWER(name) LIKE '%.xlsx' OR LOWER(name) LIKE '%.csv')"),
+            new FileTypeRule("IMAGE", "ảnh", Pattern.compile("\\b(anh|hinh anh|image|png|jpg|jpeg|webp|gif)\\b"),
+                    "(LOWER(mime) LIKE 'image/%' OR LOWER(name) ~ '\\.(png|jpe?g|webp|gif)$')"),
+            new FileTypeRule("ARCHIVE", "tệp nén", Pattern.compile("\\b(zip|rar|7z)\\b"),
+                    "(LOWER(mime) LIKE '%zip%' OR LOWER(mime) LIKE '%rar%' OR LOWER(name) ~ '\\.(zip|rar|7z)$')"),
+            new FileTypeRule("VIDEO", "video/MP4", Pattern.compile("\\b(mp4|video|mov|avi|mkv|webm)\\b"),
+                    "(LOWER(mime) LIKE 'video/%' OR LOWER(name) ~ '\\.(mp4|mov|avi|mkv|webm)$')"),
+            new FileTypeRule("AUDIO", "âm thanh", Pattern.compile("\\b(mp3|wav|m4a|audio)\\b"),
+                    "(LOWER(mime) LIKE 'audio/%' OR LOWER(name) ~ '\\.(mp3|wav|m4a)$')"),
+            new FileTypeRule("PPT", "PowerPoint", Pattern.compile("\\b(pptx|ppt|powerpoint|slide)\\b"),
+                    "(LOWER(mime) LIKE '%presentation%' OR LOWER(mime) LIKE '%powerpoint%' OR LOWER(name) ~ '\\.(ppt|pptx)$')"),
+            new FileTypeRule("TEXT", "văn bản TXT/MD", Pattern.compile("\\b(txt|md|markdown|json|xml)\\b"),
+                    "(LOWER(mime) LIKE 'text/%' OR LOWER(mime) IN ('application/json','application/xml') OR LOWER(name) ~ '\\.(txt|md|json|xml)$')")
+    );
+
     private static final Pattern LOCATION_AFTER = Pattern.compile(
-            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+([\\p{L}0-9\\s]{2,40}?)(?:\\s+(?:va|ma|nhung|dang|con|ngung|tam|da|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi)|[?.,!]|$)"
+            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+([\\p{L}0-9\\s]{2,40}?)(?:\\s+(?:hoac|hay|va|ma|nhung|dang|con|ngung|tam|da|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi|loi tra cuu)|[?.,!]|$)"
     );
     private static final Pattern EXPLICIT_DATE = Pattern.compile("\\b(\\d{1,2})/(\\d{1,2})(?:/(\\d{4}))?\\b");
-
+    private static final Pattern ROOT_SET_PHRASE = Pattern.compile(
+            "\\b(danh sach goc|toan bo danh sach|tat ca danh sach|tu dau|ban dau)\\b"
+    );
     private static final Pattern UNSUPPORTED_BIZ_CRITERIA = Pattern.compile(
             "\\b(nganh nghe|linh vuc|von dieu le|von|nguoi dai dien|giam doc|ngay thanh lap|thanh lap nam|quy mo|doanh thu|chi nhanh)\\b"
     );
     private static final Pattern UNSUPPORTED_FILE_CRITERIA = Pattern.compile(
             "\\b(thu muc|folder|dung luong|kich thuoc|lon hon|nho hon|nam nay|nam ngoai|thang truoc|tuan truoc)\\b"
     );
+    private static final Pattern UNKNOWN_FILE_EXT_AFTER_WORD = Pattern.compile(
+            "\\b(?:file|tep|tap tin)\\s+(?:dinh dang\\s+)?\\.?([a-z][a-z0-9]{1,5})\\b"
+    );
+    private static final Set<String> NON_EXTENSION_WORDS = Set.of(
+            "nao", "nay", "kia", "moi", "cu", "da", "tam", "lon", "nho", "cua", "cho", "va", "hoac",
+            "hay", "co", "khong", "hom", "ngay", "tuan", "thang", "nam", "trong", "tren", "duoi",
+            "o", "tai", "roi", "het", "duoc", "bi", "xoa", "luu", "len", "den", "tu", "bao",
+            "nhieu", "may", "can", "muon", "tim", "xem", "dem", "rieng", "chung", "noi", "bo"
+    );
 
     private ConversationFilterTool() {}
 
     public static BusinessFilter parseBusinessFilter(String question) {
         String q = AiKnowledgeService.fold(question);
-        boolean onlyErrors = q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi)\\b.*");
+        boolean onlyErrors = q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi|loi tra cuu)\\b.*");
+        boolean useRootSet = ROOT_SET_PHRASE.matcher(q).find();
 
         String statusKey = null;
         String statusLabel = null;
@@ -112,25 +168,28 @@ public final class ConversationFilterTool {
             statusLabel = "trạng thái đang hoạt động";
         }
 
-        String addressKey = null;
-        String addressLabel = null;
+        List<String> addressKeys = new ArrayList<>();
+        List<String> addressLabels = new ArrayList<>();
         for (var entry : CITY_ALIASES.entrySet()) {
             for (String alias : entry.getValue()) {
                 if (Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(q).find()) {
-                    addressKey = entry.getKey();
-                    addressLabel = "địa chỉ tại " + CITY_LABELS.getOrDefault(addressKey, addressKey);
+                    if (!addressKeys.contains(entry.getKey())) {
+                        addressKeys.add(entry.getKey());
+                        addressLabels.add(CITY_LABELS.getOrDefault(entry.getKey(), entry.getKey()));
+                    }
                     break;
                 }
             }
-            if (addressKey != null) break;
         }
-        if (addressKey == null) {
+        if (addressKeys.isEmpty()) {
             Matcher m = LOCATION_AFTER.matcher(q);
-            if (m.find()) {
+            while (m.find()) {
                 String raw = m.group(1).strip();
                 if (!raw.isBlank() && !Set.of("dau", "day", "tren", "so do", "danh sach").contains(raw)) {
-                    addressKey = raw;
-                    addressLabel = "địa chỉ chứa \"" + raw + "\"";
+                    if (!addressKeys.contains(raw)) {
+                        addressKeys.add(raw);
+                        addressLabels.add(raw);
+                    }
                 }
             }
         }
@@ -142,10 +201,17 @@ public final class ConversationFilterTool {
             if (!unsupported.contains(term)) unsupported.add(term);
         }
 
-        if (!onlyErrors && addressKey == null && statusKey == null && unsupported.isEmpty()) {
+        if (!onlyErrors && addressKeys.isEmpty() && statusKey == null && unsupported.isEmpty()) {
             return null;
         }
-        return new BusinessFilter(onlyErrors, addressKey, addressLabel, statusKey, statusLabel, unsupported);
+        return new BusinessFilter(onlyErrors, useRootSet, addressKeys, addressLabels, statusKey, statusLabel, unsupported);
+    }
+
+    public static boolean matchesAnyLocation(BusinessRow row, List<String> addressKeys) {
+        for (String key : addressKeys) {
+            if (matchesLocation(row, key)) return true;
+        }
+        return false;
     }
 
     public static boolean matchesLocation(BusinessRow row, String addressKey) {
@@ -166,20 +232,55 @@ public final class ConversationFilterTool {
         LocalDate to = null;
         String dateLabel = null;
         String invalidDateRaw = null;
+        List<String> unsupported = new ArrayList<>();
 
+        // Parse ALL explicit dates to support ranges like "từ 01/12 đến 21/12" or "từ 01/12/2026 đến 21/12/2026".
+        record RawDate(String raw, int day, int month, Integer year) {}
+        List<RawDate> rawDates = new ArrayList<>();
         Matcher dm = EXPLICIT_DATE.matcher(question);
-        if (dm.find()) {
-            String raw = dm.group(0);
-            int day = Integer.parseInt(dm.group(1));
-            int month = Integer.parseInt(dm.group(2));
-            int year = dm.group(3) != null ? Integer.parseInt(dm.group(3)) : todayVn.getYear();
-            try {
-                LocalDate parsed = LocalDate.of(year, month, day);
-                from = parsed;
-                to = parsed.plusDays(1);
-                dateLabel = "ngày " + parsed.format(DATE_VN);
-            } catch (Exception ex) {
-                invalidDateRaw = raw;
+        while (dm.find()) {
+            rawDates.add(new RawDate(
+                    dm.group(0),
+                    Integer.parseInt(dm.group(1)),
+                    Integer.parseInt(dm.group(2)),
+                    dm.group(3) != null ? Integer.parseInt(dm.group(3)) : null
+            ));
+        }
+
+        if (!rawDates.isEmpty()) {
+            if (rawDates.size() > 2) {
+                unsupported.add("nhiều hơn 2 mốc ngày trong một câu");
+            } else {
+                int fallbackYear = rawDates.stream()
+                        .map(RawDate::year)
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(todayVn.getYear());
+                List<LocalDate> parsed = new ArrayList<>();
+                for (RawDate rd : rawDates) {
+                    int year = rd.year() != null ? rd.year() : fallbackYear;
+                    try {
+                        parsed.add(LocalDate.of(year, rd.month(), rd.day()));
+                    } catch (Exception ex) {
+                        invalidDateRaw = rd.raw();
+                        break;
+                    }
+                }
+                if (invalidDateRaw == null && parsed.size() == 1) {
+                    from = parsed.get(0);
+                    to = parsed.get(0).plusDays(1);
+                    dateLabel = "ngày " + from.format(DATE_VN);
+                } else if (invalidDateRaw == null && parsed.size() == 2) {
+                    LocalDate start = parsed.get(0);
+                    LocalDate end = parsed.get(1);
+                    if (end.isBefore(start)) {
+                        invalidDateRaw = rawDates.get(0).raw() + " – " + rawDates.get(1).raw();
+                    } else {
+                        from = start;
+                        to = end.plusDays(1);
+                        dateLabel = "từ " + start.format(DATE_VN) + " đến " + end.format(DATE_VN);
+                    }
+                }
             }
         } else if (q.contains("hom qua")) {
             from = todayVn.minusDays(1);
@@ -203,51 +304,66 @@ public final class ConversationFilterTool {
             dateLabel = "tháng này (" + from.format(DATE_VN) + " – " + todayVn.format(DATE_VN) + ")";
         }
 
-        String fileType = null;
-        String fileTypeLabel = null;
-        if (Pattern.compile("\\bpdf\\b").matcher(q).find()) {
-            fileType = "PDF";
-            fileTypeLabel = "PDF";
-        } else if (Pattern.compile("\\b(word|docx|doc)\\b").matcher(q).find()) {
-            fileType = "WORD";
-            fileTypeLabel = "Word";
-        } else if (Pattern.compile("\\b(excel|xlsx|xls|csv)\\b").matcher(q).find()) {
-            fileType = "EXCEL";
-            fileTypeLabel = "Excel";
-        } else if (Pattern.compile("\\b(anh|hinh anh|image|png|jpg|jpeg|webp|gif)\\b").matcher(q).find()) {
-            fileType = "IMAGE";
-            fileTypeLabel = "ảnh";
-        } else if (Pattern.compile("\\b(zip|rar|7z|nen)\\b").matcher(q).find()) {
-            fileType = "ARCHIVE";
-            fileTypeLabel = "tệp nén";
+        List<String> fileTypes = new ArrayList<>();
+        List<String> fileTypeLabels = new ArrayList<>();
+        Set<String> knownExtTokens = new HashSet<>();
+        for (FileTypeRule rule : FILE_TYPE_RULES) {
+            if (rule.pattern().matcher(q).find()) {
+                fileTypes.add(rule.code());
+                fileTypeLabels.add(rule.label());
+            }
+        }
+        knownExtTokens.addAll(Set.of(
+                "pdf", "word", "doc", "docx", "excel", "xls", "xlsx", "csv",
+                "anh", "image", "png", "jpg", "jpeg", "webp", "gif",
+                "zip", "rar", "7z", "nen",
+                "mp4", "video", "mov", "avi", "mkv", "webm",
+                "mp3", "wav", "m4a", "audio",
+                "ppt", "pptx", "powerpoint", "slide",
+                "txt", "md", "markdown", "json", "xml"
+        ));
+
+        Matcher extMatcher = UNKNOWN_FILE_EXT_AFTER_WORD.matcher(q);
+        while (extMatcher.find()) {
+            String ext = extMatcher.group(1);
+            if (!knownExtTokens.contains(ext) && !NON_EXTENSION_WORDS.contains(ext)) {
+                String label = "định dạng ." + ext;
+                if (!unsupported.contains(label)) unsupported.add(label);
+            }
         }
 
-        List<String> unsupported = new ArrayList<>();
         Matcher um = UNSUPPORTED_FILE_CRITERIA.matcher(q);
         while (um.find()) {
             String term = um.group(1);
             if (!unsupported.contains(term)) unsupported.add(term);
         }
 
-        boolean filtered = from != null || fileType != null || invalidDateRaw != null || !unsupported.isEmpty();
-        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileType, fileTypeLabel, invalidDateRaw, unsupported);
+        boolean filtered = from != null || !fileTypes.isEmpty() || invalidDateRaw != null || !unsupported.isEmpty();
+        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileTypes, fileTypeLabels, invalidDateRaw, unsupported);
     }
 
+    public static String fileTypesSqlCondition(List<String> fileTypes) {
+        if (fileTypes == null || fileTypes.isEmpty()) return "TRUE";
+        List<String> parts = new ArrayList<>();
+        for (String code : fileTypes) {
+            for (FileTypeRule rule : FILE_TYPE_RULES) {
+                if (rule.code().equals(code)) {
+                    parts.add(rule.sql());
+                    break;
+                }
+            }
+        }
+        return parts.isEmpty() ? "TRUE" : "(" + String.join(" OR ", parts) + ")";
+    }
+
+    /** Backwards-compatible single-type helper for existing callers/tests. */
     public static String fileTypeSqlCondition(String fileType) {
-        if (fileType == null) return "TRUE";
-        return switch (fileType) {
-            case "PDF" -> "(LOWER(mime) = 'application/pdf' OR LOWER(name) LIKE '%.pdf')";
-            case "WORD" -> "(LOWER(mime) LIKE '%word%' OR LOWER(name) LIKE '%.doc' OR LOWER(name) LIKE '%.docx')";
-            case "EXCEL" -> "(LOWER(mime) LIKE '%spreadsheet%' OR LOWER(mime) LIKE '%excel%' OR LOWER(mime) = 'text/csv' OR LOWER(name) LIKE '%.xls' OR LOWER(name) LIKE '%.xlsx' OR LOWER(name) LIKE '%.csv')";
-            case "IMAGE" -> "(LOWER(mime) LIKE 'image/%' OR LOWER(name) ~ '\\.(png|jpe?g|webp|gif)$')";
-            case "ARCHIVE" -> "(LOWER(mime) LIKE '%zip%' OR LOWER(mime) LIKE '%rar%' OR LOWER(name) ~ '\\.(zip|rar|7z)$')";
-            default -> "TRUE";
-        };
+        return fileType == null ? "TRUE" : fileTypesSqlCondition(List.of(fileType));
     }
 
     public static boolean isBusinessFollowUpQuestion(String question) {
         String q = AiKnowledgeService.fold(question);
-        boolean refersSet = Pattern.compile("\\b(trong so do|trong danh sach|danh sach tren|so tren|cac cong ty do|nhung cong ty do|cac dn do|cac dn|dn nao|vua tra|moi tra|cong ty nao|doanh nghiep nao|ma nao)\\b")
+        boolean refersSet = Pattern.compile("\\b(trong so do|trong danh sach|danh sach tren|danh sach goc|toan bo danh sach|so tren|cac cong ty do|nhung cong ty do|cac dn do|cac dn|dn nao|vua tra|moi tra|cong ty nao|doanh nghiep nao|ma nao)\\b")
                 .matcher(q).find();
         boolean hasFilter = Pattern.compile("\\b(ha noi|o hn|tai hn|tp hn|ho chi minh|hcm|tphcm|sai gon|da nang|hai phong|can tho|dia chi|tinh|thanh pho|hoat dong|ngung|tam ngung|loi|that bai|loc|nganh nghe|von|giam doc|nguoi dai dien)\\b")
                 .matcher(q).find()

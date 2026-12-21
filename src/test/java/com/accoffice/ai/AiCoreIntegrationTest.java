@@ -429,6 +429,44 @@ class AiCoreIntegrationTest {
                 .param(conv.id()).query(Integer.class).single());
     }
 
+    @Test void wave2ChainedBusinessSubsetOrLocationsAndErrorWithMissingAddress() throws Exception {
+        var conv = chat.create(userA);
+        String rows = """
+                [
+                  {"mst":"0100000001","name":"Cty HN 1","address":"Ba Đình, Hà Nội","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0100000002","name":"Cty HN 2","address":"Cầu Giấy, TP Hà Nội","status":"Tạm ngừng","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0300000003","name":"Cty HCM 1","address":"Quận 1, TP. Hồ Chí Minh","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0400000004","name":"Cty DN 1","address":"Hải Châu, Đà Nẵng","status":"","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0199999999","name":"","address":"","status":"","source":"VietQR","ok":false,"error":"Timeout"}
+                ]
+                """;
+        db.sql("""
+                INSERT INTO ai_conversation_results(id,conversation_id,user_id,result_type,source,filter_json,rows_json,expires_at)
+                VALUES (?,?,?,'BUSINESS_LOOKUP','VietQR','{}'::jsonb,?::jsonb,now() + interval '24 hours')
+                """).param(UUID.randomUUID()).param(conv.id()).param(userA).param(rows).update();
+
+        var target = org.springframework.test.util.AopTestUtils.getTargetObject(chat);
+        var filterMethod = AiChatService.class.getDeclaredMethod("filterBusinessResults", long.class, UUID.class, String.class);
+        filterMethod.setAccessible(true);
+
+        // OR query: Hà Nội hoặc Đà Nẵng => 3/4
+        String orReply = (String) filterMethod.invoke(target, userA, conv.id(), "Công ty nào ở Hà Nội hoặc Đà Nẵng?");
+        assertTrue(orReply.contains("**3/4 doanh nghiệp tra thành công**"));
+
+        // Error + location: MUST report missing address metadata, NEVER return successful companies
+        String errLocReply = (String) filterMethod.invoke(target, userA, conv.id(), "Trong danh sách gốc công ty nào ở Hà Nội bị lỗi tra cứu?");
+        assertTrue(errLocReply.contains("Thiếu dữ liệu để lọc mã lỗi"));
+        assertFalse(errLocReply.contains("Cty HN 1"));
+
+        // Chained follow-up: filter Hà Nội (2 rows) -> then filter "đang hoạt động" on THAT subset (1/2, NOT including TP.HCM!)
+        String hnReply = (String) filterMethod.invoke(target, userA, conv.id(), "Trong danh sách gốc công ty nào ở Hà Nội?");
+        assertTrue(hnReply.contains("**2/4 doanh nghiệp tra thành công**"));
+        String chainedReply = (String) filterMethod.invoke(target, userA, conv.id(), "Trong số đó công ty nào đang hoạt động?");
+        assertTrue(chainedReply.contains("**1/2 doanh nghiệp tra thành công**"));
+        assertTrue(chainedReply.contains("tập kết quả đã lọc trước đó"));
+        assertFalse(chainedReply.contains("Cty HCM 1"));
+    }
+
     @Test void wave2PersonalFileStatsFiltersByVietnamDateTypeStatusAndOwner() throws Exception {
         var todayVn = java.time.LocalDate.now(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE);
         var todayMid = todayVn.atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).plusHours(9).toOffsetDateTime();
@@ -437,30 +475,35 @@ class AiCoreIntegrationTest {
         // 2 saved PDFs today for userA (must count = 2)
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a1.pdf','application/pdf',10,'w2-k1','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a2.pdf','application/pdf',10,'w2-k2','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
-        // 1 PDF yesterday, 1 Word today, 1 temporary PDF today, 1 PDF of userB today (must all be excluded)
+        // 1 PDF yesterday, 1 Word today, 1 temporary PDF today, 1 PDF of userB today
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a_old.pdf','application/pdf',10,'w2-k3','PERSONAL',?,'READY',?)").param(userA).param(yesterdayMid).update();
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a_doc.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document',10,'w2-k4','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a_tmp.pdf','application/pdf',10,'w2-k5','PERSONAL',?,'TEMPORARY',?)").param(userA).param(todayMid).update();
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','b1.pdf','application/pdf',10,'w2-k6','PERSONAL',?,'READY',?)").param(userB).param(todayMid).update();
 
-        var fromTs = todayVn.atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).toOffsetDateTime();
-        var toTs = todayVn.plusDays(1).atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).toOffsetDateTime();
-        long countA = db.sql("""
-                SELECT count(*) FROM files
-                WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
-                  AND created_at >= ? AND created_at < ?
-                  AND (""" + com.accoffice.ai.chat.ConversationFilterTool.fileTypeSqlCondition("PDF") + ")")
-                .param(userA).param(fromTs).param(toTs).query(Long.class).single();
-        assertEquals(2L, countA);
-
-        // Regression for ANDTRUE bug: no fileType filter must still execute valid SQL
         var target = org.springframework.test.util.AopTestUtils.getTargetObject(chat);
         var m = AiChatService.class.getDeclaredMethod("personalFileCounts", long.class, String.class);
         m.setAccessible(true);
+
+        // Today all types = 3 (a1.pdf, a2.pdf, a_doc.docx)
         String allTodayReply = (String) m.invoke(target, userA, "Hôm nay tôi đã tải lên bao nhiêu file?");
         assertTrue(allTodayReply.contains("**3 tệp**"));
 
-        // Regression for invalid date: must report error clearly, never silently ignore
+        // MP4 today = 0 (NOT 3!)
+        String mp4Reply = (String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MP4?");
+        assertTrue(mp4Reply.contains("**0 tệp video/MP4**"));
+
+        // Multi-type: PDF và Word (all dates for userA) = 4 (a1, a2, a_old, a_doc)
+        String multiTypeReply = (String) m.invoke(target, userA, "Bao nhiêu file PDF và Word?");
+        assertTrue(multiTypeReply.contains("**4 tệp PDF / Word**"));
+
+        // Date range: from yesterday to today = 4 (a1, a2, a_old, a_doc)
+        var fmt = java.time.format.DateTimeFormatter.ofPattern("dd/MM/yyyy");
+        String rangeQ = "Từ " + todayVn.minusDays(1).format(fmt) + " đến " + todayVn.format(fmt) + " tôi tải bao nhiêu file?";
+        String rangeReply = (String) m.invoke(target, userA, rangeQ);
+        assertTrue(rangeReply.contains("**4 tệp**"));
+
+        // Invalid date: must report error clearly
         String invalidDateReply = (String) m.invoke(target, userA, "Ngày 31/02/2026 tôi đã tải lên bao nhiêu file?");
         assertTrue(invalidDateReply.contains("31/02/2026"));
         assertTrue(invalidDateReply.contains("không hợp lệ"));

@@ -9,6 +9,46 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.*;
 
 class AiToolIntentParserTest {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+    void declaredCountChecksInputBeforeFiltering(int count) {
+        var codes = java.util.stream.IntStream.rangeClosed(1, count)
+                .mapToObj(i -> "0" + (100000000 + i)).toList();
+        var plan = AiToolIntentParser.parse("Tra " + count
+                + " MST này, lọc công ty ở Hà Nội rồi xuất Excel: " + String.join("\n", codes)).orElseThrow();
+        assertEquals(codes, plan.steps().get(0).codes());
+        assertEquals(java.util.List.of(StepType.LOOKUP_BUSINESS, StepType.FILTER_BUSINESS, StepType.PREPARE_EXPORT),
+                plan.steps().stream().map(step -> step.type()).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "Tra 2 MST 0100000001 rồi xuất Excel",
+            "Tra 1 MST 0100000001 và 0100000002 rồi xuất Excel",
+            "Tra 2 MST 0100000001 và 0100000001 rồi xuất Excel",
+            "Tra 0 MST rồi xuất Excel",
+            "Tra 11 MST rồi xuất Excel",
+            "Tra 2 doanh nghiệp rồi xuất Excel",
+            "Tra 1 MST và 2 MST 0100000001 rồi xuất Excel"
+    })
+    void invalidCountNeverStartsLookupOrExport(String input) {
+        var steps = AiToolIntentParser.parse(input).orElseThrow().steps();
+        assertEquals(1, steps.size());
+        assertEquals(StepType.CLARIFY_REQUEST, steps.get(0).type());
+    }
+
+    @Test
+    void countedSourcePreservesBranchesAndRejectsForeignTargets() {
+        var plan = AiToolIntentParser.parse("Tra 2 ma so thue 0100000001, 0100000001-001 roi xuat Excel").orElseThrow();
+        assertEquals(java.util.List.of("0100000001", "0100000001-001"), plan.steps().get(0).codes());
+        for (String input : java.util.List.of(
+                "Tra 1 MST 0100000001 rồi xuất danh sách hóa đơn ra Excel",
+                "Tra 1 MST cá nhân 0100000001 rồi xuất Excel",
+                "Tra 1 MST 0100000001 rồi xuất Excel 2026")) {
+            assertEquals(StepType.UNSUPPORTED_DATA_SOURCE, AiToolIntentParser.parse(input).orElseThrow().steps().get(0).type());
+        }
+    }
+
 
     @Test
     void parsesChainedLookupFilterExport() {

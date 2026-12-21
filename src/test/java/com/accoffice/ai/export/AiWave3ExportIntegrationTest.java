@@ -211,6 +211,33 @@ class AiWave3ExportIntegrationTest {
     }
 
     @Test
+    void countedLookupChecksDistinctCodesBeforeFilteringAndWritingExcel() throws Exception {
+        long user = createUser("count");
+        UUID conv = createConversation(user);
+        db.sql("""
+                INSERT INTO mst_history(mst, name, data_json, user_id, ts) VALUES
+                ('0100000001', 'A', '{"address":"Hà Nội"}', ?, now()),
+                ('0100000003', 'B', '{"address":"TP.HCM"}', ?, now())
+                """).params(user, user).update();
+        var result = orchestrator.executeIfApplicable(user, conv, null,
+                "Tra 2 MST 0100000001 và 0100000003 rồi lọc ở Hà Nội và xuất Excel", new AtomicBoolean(), k -> {});
+        assertNotNull(result.exportPreview(), result.markdown());
+        var ready = exportService.confirm(user, result.exportPreview().id());
+        try (var workbook = new XSSFWorkbook(exportService.download(user, ready.id()).resource().getInputStream())) {
+            var sheet = workbook.getSheet("Danh sách doanh nghiệp");
+            assertEquals("0100000001", sheet.getRow(2).getCell(1).getStringCellValue());
+            assertNull(sheet.getRow(3));
+        }
+        var previous = snapshotStore.loadLatest(user, conv, false).orElseThrow();
+        var mismatch = orchestrator.executeIfApplicable(user, conv, null,
+                "Tra 2 MST 0100000003, 0100000003 rồi xuất Excel", new AtomicBoolean(), k -> {});
+        assertNull(mismatch.exportPreview());
+        assertTrue(mismatch.markdown().contains("1 mã sau khi bỏ trùng"));
+        assertEquals(previous.id(), snapshotStore.loadLatest(user, conv, false).orElseThrow().id());
+        assertEquals(1, exportService.listByConversation(user, conv).size());
+    }
+
+    @Test
     void expiredSnapshotAndExpiredExportAreRejected() {
         long u1 = createUser("exp");
         UUID conv = createConversation(u1);

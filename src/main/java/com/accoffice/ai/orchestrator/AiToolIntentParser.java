@@ -51,9 +51,10 @@ public final class AiToolIntentParser {
     private static final Pattern NON_TAX_IDENTIFIER = Pattern.compile(
             "\\b(dien thoai|sdt|so dien thoai|so tai khoan|stk|tai khoan ngan hang|ma don hang|so hoa don|bien so|so bao hiem|bhyt)\\b"
     );
-    private static final Pattern BUSINESS_DOMAIN = Pattern.compile(
-            "\\b(mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cong ty|doanh nghiep|cty|dn)\\b"
-    );
+    private static final String BUSINESS_NOUN =
+            "(?:mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cong ty|doanh nghiep|cty|dn)";
+    private static final Pattern BUSINESS_DOMAIN = Pattern.compile("\\b" + BUSINESS_NOUN + "\\b");
+    private static final Pattern BUSINESS_COUNT = Pattern.compile("\\b([0-9]{1,9})\\s+(?=" + BUSINESS_NOUN + "\\b)");
     private static final Pattern LOOKUP_VERB = Pattern.compile("\\b(tra|tra cuu|tim|kiem tra|check)\\b");
 
     // Scope markers (ONLY control input dataset scope, NEVER data-source type!)
@@ -197,8 +198,12 @@ public final class AiToolIntentParser {
                 .toList();
 
         // Unified target-source & filter extraction executed BEFORE ALL branches (with OR without MST codes!).
-        String textWithoutCodes = codes.isEmpty() ? text : removeCodes(text, codes);
+        String textWithoutCodes = BUSINESS_CODE.matcher(text).replaceAll(" ");
         String foldedWithoutCodes = codes.isEmpty() ? q : AiKnowledgeService.fold(textWithoutCodes);
+        // Only a quantity attached to a business noun can be omitted from target validation.
+        // Never treat an unrelated number as a quantity or reuse old results for missing codes.
+        var counts = BUSINESS_COUNT.matcher(foldedWithoutCodes);
+        String targetText = counts.replaceAll("");
         String preCheckFilter = extractFilterCandidateForExistingSet(textWithoutCodes);
         ConversationFilterTool.BusinessFilter preCheckParsed = preCheckFilter != null
                 ? ConversationFilterTool.parseBusinessFilter(preCheckFilter)
@@ -217,7 +222,7 @@ public final class AiToolIntentParser {
 
         // Single unified source/target validation gate for EVERY branch (including requests with MST codes!).
         // Never skips validation just because a business MST appears in the message.
-        String unrecognizedTarget = extractUnrecognizedExportTarget(foldedWithoutCodes, preCheckParsed);
+        String unrecognizedTarget = extractUnrecognizedExportTarget(targetText, preCheckParsed);
         if (!unrecognizedTarget.isBlank()) {
             return Optional.of(new ToolPlan(
                     List.of(ToolStep.unsupportedDataSource(
@@ -230,6 +235,23 @@ public final class AiToolIntentParser {
         }
 
         // Case 1: Message contains validated business MST codes (source gate already passed!).
+        if (counts.reset().find()) {
+            int declared = Integer.parseInt(counts.group(1));
+            String clarification = null;
+            if (counts.find()) {
+                clarification = "Bạn vui lòng ghi một số lượng chung cho danh sách MST cần tra.";
+            } else if (declared < 1 || declared > ChatRoute.MAX_BUSINESS_CODES) {
+                clarification = "Mỗi lần tra từ 1 đến " + ChatRoute.MAX_BUSINESS_CODES
+                        + " MST doanh nghiệp khác nhau. Bạn vui lòng kiểm tra lại số lượng hoặc chia nhóm.";
+            } else if (declared != codes.size()) {
+                clarification = "Bạn yêu cầu tra " + declared + " MST nhưng mình nhận được " + codes.size()
+                        + " mã sau khi bỏ trùng. Vui lòng gửi lại danh sách hoặc sửa số lượng trước khi xuất Excel.";
+            }
+            if (clarification != null) {
+                return Optional.of(new ToolPlan(List.of(ToolStep.clarify(clarification, text)), "Làm rõ số lượng MST"));
+            }
+        }
+
         if (!codes.isEmpty()) {
             if (codes.size() > ChatRoute.MAX_BUSINESS_CODES) {
                 return Optional.of(new ToolPlan(
@@ -358,14 +380,6 @@ public final class AiToolIntentParser {
         s = LEADING_EXPORT_VERB.matcher(s).replaceFirst("").strip();
         s = INLINE_FORMAT_TAIL.matcher(s).replaceFirst("").strip();
         return s;
-    }
-
-    private static String removeCodes(String rawText, List<String> codes) {
-        String out = rawText;
-        for (String c : codes) {
-            out = out.replace(c, " ");
-        }
-        return out;
     }
 
     private static boolean hasResidualFilterCue(String rawText) {

@@ -97,7 +97,7 @@ record ChatRoute(Kind kind, String code, List<String> businessCodes) {
                 && (MY_STORAGE.matcher(q).find()
                     || DIFFERENT_SCOPE.matcher(q).find()
                     || !ConversationFilterTool.parsePersonalFileCriteria(text, java.time.LocalDate.now(ConversationFilterTool.VN_ZONE)).fileTypes().isEmpty()
-                    || q.matches(".*\\b\\d{1,2}/\\d{1,2}(?:/\\d{4})?\\b.*"))) {
+                    || ConversationFilterTool.hasExplicitDate(text))) {
             return of(DIFFERENT_SCOPE.matcher(q).find() ? Kind.FILE_SCOPE : Kind.PERSONAL_FILES);
         }
         if (ConversationFilterTool.isBusinessFollowUpQuestion(text)) {

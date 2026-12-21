@@ -465,6 +465,12 @@ class AiCoreIntegrationTest {
         assertTrue(chainedReply.contains("**1/2 doanh nghiệp tra thành công**"));
         assertTrue(chainedReply.contains("tập kết quả đã lọc trước đó"));
         assertFalse(chainedReply.contains("Cty HCM 1"));
+
+        // Negation on root set: "không ở Hà Nội" => Cty HCM 1 & Cty DN 1 (2/4, NEVER Cty HN 1 or Cty HN 2!)
+        String notHnReply = (String) filterMethod.invoke(target, userA, conv.id(), "Trong danh sách gốc công ty nào không ở Hà Nội?");
+        assertTrue(notHnReply.contains("**2/4 doanh nghiệp tra thành công**"));
+        assertTrue(notHnReply.contains("Cty HCM 1") && notHnReply.contains("Cty DN 1"));
+        assertFalse(notHnReply.contains("Cty HN 1"));
     }
 
     @Test void wave2PersonalFileStatsFiltersByVietnamDateTypeStatusAndOwner() throws Exception {
@@ -491,7 +497,7 @@ class AiCoreIntegrationTest {
 
         // MP4 today = 0 (NOT 3!)
         String mp4Reply = (String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MP4?");
-        assertTrue(mp4Reply.contains("**0 tệp video/MP4**"));
+        assertTrue(mp4Reply.contains("**0 tệp MP4**"));
 
         // Multi-type: PDF và Word (all dates for userA) = 4 (a1, a2, a_old, a_doc)
         String multiTypeReply = (String) m.invoke(target, userA, "Bao nhiêu file PDF và Word?");
@@ -507,5 +513,16 @@ class AiCoreIntegrationTest {
         String invalidDateReply = (String) m.invoke(target, userA, "Ngày 31/02/2026 tôi đã tải lên bao nhiêu file?");
         assertTrue(invalidDateReply.contains("31/02/2026"));
         assertTrue(invalidDateReply.contains("không hợp lệ"));
+
+        // Exact extension vs group & negation NOT
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','clip.mov','video/quicktime',10,'w2-mov','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','pic.png','image/png',10,'w2-png','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MP4?")).contains("**0 tệp MP4**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MOV?")).contains("**1 tệp MOV**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file video?")).contains("**1 tệp video**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file JPG?")).contains("**0 tệp JPG/JPEG**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file PNG?")).contains("**1 tệp PNG**"));
+        // Today saved files for userA: a1.pdf, a2.pdf, a_doc.docx, clip.mov, pic.png (5 total; 3 are NOT PDF)
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file không phải PDF?")).contains("**3 tệp không phải PDF**"));
     }
 }

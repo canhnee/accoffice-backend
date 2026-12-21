@@ -10,8 +10,8 @@ import java.util.regex.Pattern;
 
 /**
  * Deterministic local parsers and formatters for Wave 2:
- * - D2.1: Multi-condition business filters (AND/OR addresses, status, errors, missing-data reporting)
- * - D2.2: Personal file statistics (date ranges, multi file types, invalid dates, unsupported criteria)
+ * - D2.1: Multi-condition business filters (AND/OR addresses, NOT exclusions, status, errors, missing-data reporting)
+ * - D2.2: Personal file statistics (date ranges, exact extensions vs groups, NOT exclusions, invalid dates, unsupported criteria)
  */
 public final class ConversationFilterTool {
     public static final ZoneId VN_ZONE = ZoneId.of("Asia/Ho_Chi_Minh");
@@ -32,8 +32,10 @@ public final class ConversationFilterTool {
             boolean useRootSet,
             List<String> addressKeys,
             List<String> addressLabels,
+            boolean negateLocation,
             String statusKey,
             String statusLabel,
+            boolean negateStatus,
             List<String> unsupportedCriteria
     ) {
         public boolean hasLocationFilter() {
@@ -52,9 +54,11 @@ public final class ConversationFilterTool {
             List<String> parts = new ArrayList<>();
             if (onlyErrors) parts.add("mã tra cứu lỗi");
             if (hasLocationFilter()) {
-                parts.add("địa chỉ tại " + String.join(" hoặc ", addressLabels));
+                parts.add((negateLocation ? "không ở " : "địa chỉ tại ") + String.join(" hoặc ", addressLabels));
             }
-            if (hasStatusFilter()) parts.add(statusLabel);
+            if (hasStatusFilter()) {
+                parts.add((negateStatus ? "không thuộc " : "") + statusLabel);
+            }
             return String.join(" và ", parts);
         }
     }
@@ -66,6 +70,7 @@ public final class ConversationFilterTool {
             String dateLabel,
             List<String> fileTypes,
             List<String> fileTypeLabels,
+            boolean negateFileTypes,
             String invalidDateRaw,
             List<String> unsupportedCriteria
     ) {
@@ -75,7 +80,7 @@ public final class ConversationFilterTool {
 
         public String describeTypes() {
             if (!hasFileTypeFilter()) return "tệp";
-            return "tệp " + String.join(" / ", fileTypeLabels);
+            return (negateFileTypes ? "tệp không phải " : "tệp ") + String.join(" / ", fileTypeLabels);
         }
     }
 
@@ -105,27 +110,81 @@ public final class ConversationFilterTool {
             "can tho", "Cần Thơ"
     );
 
-    private record FileTypeRule(String code, String label, Pattern pattern, String sql) {}
+    private record FileTypeRule(String code, String label, Pattern pattern, String sql, boolean isGroup) {}
 
+    // Exact extensions are separated from broad groups so asking "MP4" never counts "MOV"
+    // and asking "JPG" never counts "PNG".
     private static final List<FileTypeRule> FILE_TYPE_RULES = List.of(
+            // Exact extensions
             new FileTypeRule("PDF", "PDF", Pattern.compile("\\bpdf\\b"),
-                    "(LOWER(mime) = 'application/pdf' OR LOWER(name) LIKE '%.pdf')"),
-            new FileTypeRule("WORD", "Word", Pattern.compile("\\b(word|docx|doc)\\b"),
-                    "(LOWER(mime) LIKE '%word%' OR LOWER(name) LIKE '%.doc' OR LOWER(name) LIKE '%.docx')"),
-            new FileTypeRule("EXCEL", "Excel", Pattern.compile("\\b(excel|xlsx|xls|csv)\\b"),
-                    "(LOWER(mime) LIKE '%spreadsheet%' OR LOWER(mime) LIKE '%excel%' OR LOWER(mime) = 'text/csv' OR LOWER(name) LIKE '%.xls' OR LOWER(name) LIKE '%.xlsx' OR LOWER(name) LIKE '%.csv')"),
-            new FileTypeRule("IMAGE", "ảnh", Pattern.compile("\\b(anh|hinh anh|image|png|jpg|jpeg|webp|gif)\\b"),
-                    "(LOWER(mime) LIKE 'image/%' OR LOWER(name) ~ '\\.(png|jpe?g|webp|gif)$')"),
-            new FileTypeRule("ARCHIVE", "tệp nén", Pattern.compile("\\b(zip|rar|7z)\\b"),
-                    "(LOWER(mime) LIKE '%zip%' OR LOWER(mime) LIKE '%rar%' OR LOWER(name) ~ '\\.(zip|rar|7z)$')"),
-            new FileTypeRule("VIDEO", "video/MP4", Pattern.compile("\\b(mp4|video|mov|avi|mkv|webm)\\b"),
-                    "(LOWER(mime) LIKE 'video/%' OR LOWER(name) ~ '\\.(mp4|mov|avi|mkv|webm)$')"),
-            new FileTypeRule("AUDIO", "âm thanh", Pattern.compile("\\b(mp3|wav|m4a|audio)\\b"),
-                    "(LOWER(mime) LIKE 'audio/%' OR LOWER(name) ~ '\\.(mp3|wav|m4a)$')"),
-            new FileTypeRule("PPT", "PowerPoint", Pattern.compile("\\b(pptx|ppt|powerpoint|slide)\\b"),
-                    "(LOWER(mime) LIKE '%presentation%' OR LOWER(mime) LIKE '%powerpoint%' OR LOWER(name) ~ '\\.(ppt|pptx)$')"),
-            new FileTypeRule("TEXT", "văn bản TXT/MD", Pattern.compile("\\b(txt|md|markdown|json|xml)\\b"),
-                    "(LOWER(mime) LIKE 'text/%' OR LOWER(mime) IN ('application/json','application/xml') OR LOWER(name) ~ '\\.(txt|md|json|xml)$')")
+                    "(LOWER(mime) = 'application/pdf' OR LOWER(name) LIKE '%.pdf')", false),
+            new FileTypeRule("DOCX", "DOCX", Pattern.compile("\\bdocx\\b"),
+                    "(LOWER(mime) = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' OR LOWER(name) LIKE '%.docx')", false),
+            new FileTypeRule("DOC", "DOC", Pattern.compile("\\bdoc\\b"),
+                    "(LOWER(mime) = 'application/msword' OR LOWER(name) LIKE '%.doc')", false),
+            new FileTypeRule("XLSX", "XLSX", Pattern.compile("\\bxlsx\\b"),
+                    "(LOWER(mime) = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' OR LOWER(name) LIKE '%.xlsx')", false),
+            new FileTypeRule("XLS", "XLS", Pattern.compile("\\bxls\\b"),
+                    "(LOWER(mime) = 'application/vnd.ms-excel' OR LOWER(name) LIKE '%.xls')", false),
+            new FileTypeRule("CSV", "CSV", Pattern.compile("\\bcsv\\b"),
+                    "(LOWER(mime) = 'text/csv' OR LOWER(name) LIKE '%.csv')", false),
+            new FileTypeRule("PPTX", "PPTX", Pattern.compile("\\bpptx\\b"),
+                    "(LOWER(mime) = 'application/vnd.openxmlformats-officedocument.presentationml.presentation' OR LOWER(name) LIKE '%.pptx')", false),
+            new FileTypeRule("PPT", "PPT", Pattern.compile("\\bppt\\b"),
+                    "(LOWER(mime) = 'application/vnd.ms-powerpoint' OR LOWER(name) LIKE '%.ppt')", false),
+            new FileTypeRule("PNG", "PNG", Pattern.compile("\\bpng\\b"),
+                    "(LOWER(mime) = 'image/png' OR LOWER(name) LIKE '%.png')", false),
+            new FileTypeRule("JPG", "JPG/JPEG", Pattern.compile("\\b(jpg|jpeg)\\b"),
+                    "(LOWER(mime) = 'image/jpeg' OR LOWER(name) ~ '\\.(jpe?g)$')", false),
+            new FileTypeRule("WEBP", "WEBP", Pattern.compile("\\bwebp\\b"),
+                    "(LOWER(mime) = 'image/webp' OR LOWER(name) LIKE '%.webp')", false),
+            new FileTypeRule("GIF", "GIF", Pattern.compile("\\bgif\\b"),
+                    "(LOWER(mime) = 'image/gif' OR LOWER(name) LIKE '%.gif')", false),
+            new FileTypeRule("MP4", "MP4", Pattern.compile("\\bmp4\\b"),
+                    "(LOWER(mime) = 'video/mp4' OR LOWER(name) LIKE '%.mp4')", false),
+            new FileTypeRule("MOV", "MOV", Pattern.compile("\\bmov\\b"),
+                    "(LOWER(mime) = 'video/quicktime' OR LOWER(name) LIKE '%.mov')", false),
+            new FileTypeRule("AVI", "AVI", Pattern.compile("\\bavi\\b"),
+                    "(LOWER(mime) = 'video/x-msvideo' OR LOWER(name) LIKE '%.avi')", false),
+            new FileTypeRule("MKV", "MKV", Pattern.compile("\\bmkv\\b"),
+                    "(LOWER(mime) = 'video/x-matroska' OR LOWER(name) LIKE '%.mkv')", false),
+            new FileTypeRule("WEBM", "WEBM", Pattern.compile("\\bwebm\\b"),
+                    "(LOWER(mime) = 'video/webm' OR LOWER(name) LIKE '%.webm')", false),
+            new FileTypeRule("MP3", "MP3", Pattern.compile("\\bmp3\\b"),
+                    "(LOWER(mime) = 'audio/mpeg' OR LOWER(name) LIKE '%.mp3')", false),
+            new FileTypeRule("WAV", "WAV", Pattern.compile("\\bwav\\b"),
+                    "(LOWER(mime) = 'audio/wav' OR LOWER(name) LIKE '%.wav')", false),
+            new FileTypeRule("M4A", "M4A", Pattern.compile("\\bm4a\\b"),
+                    "(LOWER(mime) = 'audio/mp4' OR LOWER(name) LIKE '%.m4a')", false),
+            new FileTypeRule("ZIP", "ZIP", Pattern.compile("\\bzip\\b"),
+                    "(LOWER(mime) = 'application/zip' OR LOWER(name) LIKE '%.zip')", false),
+            new FileTypeRule("RAR", "RAR", Pattern.compile("\\brar\\b"),
+                    "(LOWER(mime) IN ('application/x-rar-compressed','application/vnd.rar') OR LOWER(name) LIKE '%.rar')", false),
+            new FileTypeRule("7Z", "7Z", Pattern.compile("\\b7z\\b"),
+                    "(LOWER(mime) = 'application/x-7z-compressed' OR LOWER(name) LIKE '%.7z')", false),
+            new FileTypeRule("TXT", "TXT", Pattern.compile("\\btxt\\b"),
+                    "(LOWER(mime) = 'text/plain' OR LOWER(name) LIKE '%.txt')", false),
+            new FileTypeRule("MD", "MD", Pattern.compile("\\b(md|markdown)\\b"),
+                    "(LOWER(mime) = 'text/markdown' OR LOWER(name) LIKE '%.md')", false),
+            new FileTypeRule("JSON", "JSON", Pattern.compile("\\bjson\\b"),
+                    "(LOWER(mime) = 'application/json' OR LOWER(name) LIKE '%.json')", false),
+            new FileTypeRule("XML", "XML", Pattern.compile("\\bxml\\b"),
+                    "(LOWER(mime) IN ('application/xml','text/xml') OR LOWER(name) LIKE '%.xml')", false),
+            // Broad groups (only matched when the group word itself is present)
+            new FileTypeRule("WORD", "Word", Pattern.compile("\\bword\\b"),
+                    "(LOWER(mime) LIKE '%word%' OR LOWER(name) ~ '\\.(doc|docx)$')", true),
+            new FileTypeRule("EXCEL", "Excel", Pattern.compile("\\bexcel\\b"),
+                    "(LOWER(mime) LIKE '%spreadsheet%' OR LOWER(mime) LIKE '%excel%' OR LOWER(mime) = 'text/csv' OR LOWER(name) ~ '\\.(xls|xlsx|csv)$')", true),
+            new FileTypeRule("PPT_GROUP", "PowerPoint", Pattern.compile("\\b(powerpoint|slide)\\b"),
+                    "(LOWER(mime) LIKE '%presentation%' OR LOWER(mime) LIKE '%powerpoint%' OR LOWER(name) ~ '\\.(ppt|pptx)$')", true),
+            new FileTypeRule("IMAGE", "ảnh", Pattern.compile("\\b(anh|hinh anh|image)\\b"),
+                    "(LOWER(mime) LIKE 'image/%' OR LOWER(name) ~ '\\.(png|jpe?g|webp|gif)$')", true),
+            new FileTypeRule("VIDEO", "video", Pattern.compile("\\bvideo\\b"),
+                    "(LOWER(mime) LIKE 'video/%' OR LOWER(name) ~ '\\.(mp4|mov|avi|mkv|webm)$')", true),
+            new FileTypeRule("AUDIO", "âm thanh", Pattern.compile("\\b(am thanh|audio)\\b"),
+                    "(LOWER(mime) LIKE 'audio/%' OR LOWER(name) ~ '\\.(mp3|wav|m4a)$')", true),
+            new FileTypeRule("ARCHIVE", "tệp nén", Pattern.compile("\\b(tep nen|file nen)\\b"),
+                    "(LOWER(mime) LIKE '%zip%' OR LOWER(mime) LIKE '%rar%' OR LOWER(name) ~ '\\.(zip|rar|7z)$')", true)
     );
 
     private static final Pattern LOCATION_AFTER = Pattern.compile(
@@ -144,6 +203,15 @@ public final class ConversationFilterTool {
     private static final Pattern UNKNOWN_FILE_EXT_AFTER_WORD = Pattern.compile(
             "\\b(?:file|tep|tap tin)\\s+(?:dinh dang\\s+)?\\.?([a-z][a-z0-9]{1,5})\\b"
     );
+    private static final Pattern FILE_NEGATION = Pattern.compile(
+            "\\b(khong phai|khong thuoc|khong la|ngoai tru|loai tru|tru file|tru tep|khac file|khac tep)\\b"
+    );
+    private static final Pattern LOCATION_NEGATION = Pattern.compile(
+            "\\b(khong o|khong tai|khong nam o|khong phai o|khong phai tai|khong thuoc|ngoai tru|tru )\\b"
+    );
+    private static final Pattern STATUS_NEGATION = Pattern.compile(
+            "\\b(khong dang hoat dong|khong con hoat dong|khong hoat dong|khong phai dang hoat dong)\\b"
+    );
     private static final Set<String> NON_EXTENSION_WORDS = Set.of(
             "nao", "nay", "kia", "moi", "cu", "da", "tam", "lon", "nho", "cua", "cho", "va", "hoac",
             "hay", "co", "khong", "hom", "ngay", "tuan", "thang", "nam", "trong", "tren", "duoi",
@@ -153,17 +221,23 @@ public final class ConversationFilterTool {
 
     private ConversationFilterTool() {}
 
+    public static boolean hasExplicitDate(String rawText) {
+        return rawText != null && EXPLICIT_DATE.matcher(rawText).find();
+    }
+
     public static BusinessFilter parseBusinessFilter(String question) {
         String q = AiKnowledgeService.fold(question);
         boolean onlyErrors = q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi|loi tra cuu)\\b.*");
         boolean useRootSet = ROOT_SET_PHRASE.matcher(q).find();
+        boolean negateLocation = LOCATION_NEGATION.matcher(q).find();
+        boolean negateStatus = STATUS_NEGATION.matcher(q).find();
 
         String statusKey = null;
         String statusLabel = null;
         if (q.matches(".*\\b(ngung hoat dong|tam ngung|da dong|nghi|giai the)\\b.*")) {
             statusKey = "ngung";
             statusLabel = "trạng thái ngừng/tạm ngừng";
-        } else if (q.matches(".*\\b(dang hoat dong|con hoat dong|hoat dong binh thuong)\\b.*")) {
+        } else if (negateStatus || q.matches(".*\\b(dang hoat dong|con hoat dong|hoat dong binh thuong)\\b.*")) {
             statusKey = "dang hoat dong";
             statusLabel = "trạng thái đang hoạt động";
         }
@@ -204,7 +278,8 @@ public final class ConversationFilterTool {
         if (!onlyErrors && addressKeys.isEmpty() && statusKey == null && unsupported.isEmpty()) {
             return null;
         }
-        return new BusinessFilter(onlyErrors, useRootSet, addressKeys, addressLabels, statusKey, statusLabel, unsupported);
+        return new BusinessFilter(onlyErrors, useRootSet, addressKeys, addressLabels, negateLocation,
+                statusKey, statusLabel, negateStatus, unsupported);
     }
 
     public static boolean matchesAnyLocation(BusinessRow row, List<String> addressKeys) {
@@ -234,7 +309,6 @@ public final class ConversationFilterTool {
         String invalidDateRaw = null;
         List<String> unsupported = new ArrayList<>();
 
-        // Parse ALL explicit dates to support ranges like "từ 01/12 đến 21/12" or "từ 01/12/2026 đến 21/12/2026".
         record RawDate(String raw, int day, int month, Integer year) {}
         List<RawDate> rawDates = new ArrayList<>();
         Matcher dm = EXPLICIT_DATE.matcher(question);
@@ -313,6 +387,11 @@ public final class ConversationFilterTool {
                 fileTypeLabels.add(rule.label());
             }
         }
+        boolean negateFileTypes = !fileTypes.isEmpty() && FILE_NEGATION.matcher(q).find();
+        if (fileTypes.isEmpty() && FILE_NEGATION.matcher(q).find()) {
+            unsupported.add("điều kiện phủ định chưa rõ loại tệp");
+        }
+
         knownExtTokens.addAll(Set.of(
                 "pdf", "word", "doc", "docx", "excel", "xls", "xlsx", "csv",
                 "anh", "image", "png", "jpg", "jpeg", "webp", "gif",
@@ -339,10 +418,14 @@ public final class ConversationFilterTool {
         }
 
         boolean filtered = from != null || !fileTypes.isEmpty() || invalidDateRaw != null || !unsupported.isEmpty();
-        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileTypes, fileTypeLabels, invalidDateRaw, unsupported);
+        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileTypes, fileTypeLabels, negateFileTypes, invalidDateRaw, unsupported);
     }
 
     public static String fileTypesSqlCondition(List<String> fileTypes) {
+        return fileTypesSqlCondition(fileTypes, false);
+    }
+
+    public static String fileTypesSqlCondition(List<String> fileTypes, boolean negate) {
         if (fileTypes == null || fileTypes.isEmpty()) return "TRUE";
         List<String> parts = new ArrayList<>();
         for (String code : fileTypes) {
@@ -353,12 +436,14 @@ public final class ConversationFilterTool {
                 }
             }
         }
-        return parts.isEmpty() ? "TRUE" : "(" + String.join(" OR ", parts) + ")";
+        if (parts.isEmpty()) return "TRUE";
+        String union = "(" + String.join(" OR ", parts) + ")";
+        return negate ? "(NOT " + union + ")" : union;
     }
 
     /** Backwards-compatible single-type helper for existing callers/tests. */
     public static String fileTypeSqlCondition(String fileType) {
-        return fileType == null ? "TRUE" : fileTypesSqlCondition(List.of(fileType));
+        return fileType == null ? "TRUE" : fileTypesSqlCondition(List.of(fileType), false);
     }
 
     public static boolean isBusinessFollowUpQuestion(String question) {

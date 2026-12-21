@@ -27,6 +27,16 @@ class ConversationFilterToolTest {
         assertNotNull(rootAsk);
         assertTrue(rootAsk.useRootSet());
         assertEquals(List.of("ho chi minh"), rootAsk.addressKeys());
+
+        var notHn = ConversationFilterTool.parseBusinessFilter("Công ty nào không ở Hà Nội?");
+        assertNotNull(notHn);
+        assertTrue(notHn.negateLocation());
+        assertEquals(List.of("ha noi"), notHn.addressKeys());
+
+        var notActive = ConversationFilterTool.parseBusinessFilter("Trong số đó công ty nào không đang hoạt động?");
+        assertNotNull(notActive);
+        assertTrue(notActive.negateStatus());
+        assertEquals("dang hoat dong", notActive.statusKey());
     }
 
     @Test
@@ -54,8 +64,24 @@ class ConversationFilterToolTest {
         LocalDate today = LocalDate.of(2026, 12, 21);
 
         var mp4 = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi tải bao nhiêu file MP4?", today);
-        assertEquals(List.of("VIDEO"), mp4.fileTypes());
-        assertTrue(ConversationFilterTool.fileTypesSqlCondition(mp4.fileTypes()).contains("mp4"));
+        assertEquals(List.of("MP4"), mp4.fileTypes());
+        assertFalse(mp4.negateFileTypes());
+        String mp4Sql = ConversationFilterTool.fileTypesSqlCondition(mp4.fileTypes(), mp4.negateFileTypes());
+        assertTrue(mp4Sql.contains("mp4") && !mp4Sql.contains("mov"));
+
+        var jpg = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file JPG?", today);
+        assertEquals(List.of("JPG"), jpg.fileTypes());
+        String jpgSql = ConversationFilterTool.fileTypesSqlCondition(jpg.fileTypes(), jpg.negateFileTypes());
+        assertTrue(jpgSql.contains("jpeg") && !jpgSql.contains("png"));
+
+        var imgGroup = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file ảnh?", today);
+        assertEquals(List.of("IMAGE"), imgGroup.fileTypes());
+        assertTrue(ConversationFilterTool.fileTypesSqlCondition(imgGroup.fileTypes(), false).contains("png"));
+
+        var notPdf = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file không phải PDF?", today);
+        assertEquals(List.of("PDF"), notPdf.fileTypes());
+        assertTrue(notPdf.negateFileTypes());
+        assertTrue(ConversationFilterTool.fileTypesSqlCondition(notPdf.fileTypes(), true).startsWith("(NOT "));
 
         var pdfAndWord = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file PDF và Word?", today);
         assertEquals(List.of("PDF", "WORD"), pdfAndWord.fileTypes());

@@ -2,6 +2,8 @@ package com.accoffice.ai;
 
 import com.accoffice.ai.chat.AiChatService;
 import com.accoffice.ai.rag.AiKnowledgeService;
+import com.accoffice.ai.rag.DocumentReviewService;
+import java.time.LocalDate;
 import com.accoffice.ai.usage.AiUsageService;
 import com.accoffice.ai.usage.AiQuotaPolicyService;
 import com.accoffice.auth.model.User;
@@ -30,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.*;
         "BOOTSTRAP_ADMIN_PASSWORD=",
         // V13 requires pgvector; V15/V16 add immutable and transitive RAG provenance. Set
         // TEST_FLYWAY_TARGET=12 to reproduce the pre-AI schema explicitly.
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:21}"
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:25}"
 })
 @Transactional
 @EnabledIfEnvironmentVariable(named = "TEST_DB_URL", matches = "jdbc:postgresql://.+/\\w+_test")
@@ -575,5 +577,55 @@ class AiCoreIntegrationTest {
         // Diacritic collision: "lưu trữ" (trữ) vs "trừ" (exclude) — total PDFs for userA across all dates = 3 (a1, a2, a_old); today = 2; today non-PDF = 5
         assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi đã lưu trữ bao nhiêu file PDF?")).contains("**2 tệp PDF**"));
         assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi đã lưu trữ bao nhiêu file trừ PDF?")).contains("**5 tệp không phải PDF**"));
+    }
+
+    @Autowired DocumentReviewService review;
+
+    private DocumentReviewService.Document approved(String text, LocalDate from, LocalDate until) {
+        Article a = new Article();
+        a.setTitle("Văn bản " + text);
+        a.setBodyMarkdown("# Điều 2\n" + text);
+        a.setCreatedBy(adminId);
+        articles.saveAndFlush(a);
+        String version = AiKnowledgeService.fingerprint(a);
+        long id = db.sql("""
+                INSERT INTO ai_knowledge_sources(source_type,source_ref,title,enabled,status,active_version,chunk_count,enabled_by)
+                VALUES ('ARTICLE',?,?,TRUE,'READY',?,1,?) RETURNING id
+                """).param(a.getId()).param(a.getTitle()).param(version).param(adminId).query(Long.class).single();
+        db.sql("""
+                INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded)
+                VALUES (?,?,0,?,'Điều 2',?,?)
+                """).param(id).param(version).param(a.getTitle()).param(text).param(AiKnowledgeService.fold(text)).update();
+        review.approve(adminId, id, new DocumentReviewService.Approval(version, "TEST-A", from, until));
+        assertEquals(from, review.approval(id).validFrom());
+        return review.documents(userA, from).stream().filter(d -> d.id()==id).findFirst().orElseThrow();
+    }
+
+    @Test void exactClauseConsentDateBoundariesAndRevocation() {
+        LocalDate start = LocalDate.of(2026,1,1);
+        var old = approved("Bản cũ", start.minusYears(1), start.minusDays(1));
+        var current = approved("Bản mới", start, null);
+        var query = new DocumentReviewService.Request(current.id(), current.version(), start, "dieu 2", true);
+        assertEquals("Bản mới", review.review(userA, query).passages().get(0).content());
+        assertEquals("Bản cũ", review.review(userA, new DocumentReviewService.Request(old.id(), old.version(),
+                start.minusDays(1), "Điều 2", true)).passages().get(0).content());
+        assertThrows(BusinessException.class, () -> review.review(userA,
+                new DocumentReviewService.Request(old.id(), old.version(), start, "Điều 2", true)));
+        assertThrows(BusinessException.class, () -> review.review(userA,
+                new DocumentReviewService.Request(current.id(), current.version(), start, "Điều 2", false)));
+        assertTrue(review.review(userA, new DocumentReviewService.Request(current.id(), current.version(),
+                start,"Điều 20",true)).passages().isEmpty());
+        db.sql("UPDATE ai_knowledge_sources SET enabled=false WHERE id=?").param(current.id()).update();
+        assertNull(review.approval(current.id()));
+        assertThrows(BusinessException.class, () -> review.review(userA, query));
+    }
+
+    @Test void overlappingApprovalsFailClosed() {
+        LocalDate date = LocalDate.of(2026,1,1);
+        var a = approved("Một",date,null);
+        var b = approved("Hai",date,null);
+        assertTrue(b.ambiguous());
+        assertThrows(BusinessException.class, () -> review.review(userA,
+                new DocumentReviewService.Request(a.id(), a.version(), date, "Điều 2", true)));
     }
 }

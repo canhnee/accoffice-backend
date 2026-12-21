@@ -2,6 +2,7 @@ package com.accoffice.ai.controller;
 
 import com.accoffice.ai.gateway.AiGatewayClient;
 import com.accoffice.ai.chat.AiChatService;
+import com.accoffice.ai.export.AiExportService;
 import com.accoffice.ai.ocr.AiOcrService;
 import com.accoffice.ai.rag.AiKnowledgeService;
 import com.accoffice.ai.usage.AiUsageService;
@@ -28,10 +29,11 @@ public class AiController {
     private final AiKnowledgeService knowledge;
     private final AiGatewayClient gateway;
     private final AiChatService chat;
+    private final AiExportService exports;
 
     public AiController(AiOcrService ocr, AiUsageService usage, AiKnowledgeService knowledge,
-                        AiGatewayClient gateway, AiChatService chat) {
-        this.ocr=ocr; this.usage=usage; this.knowledge=knowledge; this.gateway=gateway; this.chat=chat;
+                        AiGatewayClient gateway, AiChatService chat, AiExportService exports) {
+        this.ocr=ocr; this.usage=usage; this.knowledge=knowledge; this.gateway=gateway; this.chat=chat; this.exports=exports;
     }
 
     public record OcrRequest(@NotBlank String documentType, boolean consent, @jakarta.validation.constraints.NotNull UUID requestId) {}
@@ -82,6 +84,36 @@ public class AiController {
     public ApiResponse<AiKnowledgeService.SearchResult> source(@PathVariable UUID messageId,
             @PathVariable int citation, @AuthenticationPrincipal UserPrincipal actor) {
         return ApiResponse.success(knowledge.openSource(actor.id(), messageId, citation));
+    }
+
+    @GetMapping("/conversations/{id}/exports")
+    public ApiResponse<List<AiExportService.ExportSummary>> conversationExports(@PathVariable UUID id,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(exports.listByConversation(actor.id(), id));
+    }
+    @PostMapping("/exports/{exportId}/confirm")
+    public ApiResponse<AiExportService.ExportSummary> confirmExport(@PathVariable UUID exportId,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(exports.confirm(actor.id(), exportId));
+    }
+    @PostMapping("/exports/{exportId}/cancel")
+    public ApiResponse<AiExportService.ExportSummary> cancelExport(@PathVariable UUID exportId,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        return ApiResponse.success(exports.cancel(actor.id(), exportId));
+    }
+    @GetMapping("/exports/{exportId}/download")
+    public ResponseEntity<org.springframework.core.io.Resource> downloadExport(@PathVariable UUID exportId,
+            @AuthenticationPrincipal UserPrincipal actor) {
+        var payload = exports.download(actor.id(), exportId);
+        var disposition = org.springframework.http.ContentDisposition.attachment()
+                .filename(payload.filename(), java.nio.charset.StandardCharsets.UTF_8)
+                .build();
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(payload.contentType()))
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
+                .header("X-Content-Type-Options", "nosniff")
+                .contentLength(payload.size())
+                .body(payload.resource());
     }
 
     @GetMapping("/health")

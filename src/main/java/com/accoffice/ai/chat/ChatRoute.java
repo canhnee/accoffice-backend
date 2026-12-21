@@ -6,11 +6,11 @@ import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 /** Choose only known, read-only lookups. No endpoint or user ID comes from model text. */
-record ChatRoute(Kind kind, String code, List<String> businessCodes) {
+public record ChatRoute(Kind kind, String code, List<String> businessCodes) {
     ChatRoute(Kind kind, String code) { this(kind, code, List.of()); }
-    static final int MAX_BUSINESS_CODES = 10;
+    public static final int MAX_BUSINESS_CODES = 10;
 
-    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, BUSINESS_FILTER, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, FEATURE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP }
+    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, BUSINESS_FILTER, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, FEATURE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP, WORKFLOW }
     private static final Pattern CODE = Pattern.compile("(?<![\\p{L}\\d-])(?:\\d{12}|\\d{10}(?:-\\d{3})?)(?![\\p{L}\\d-])");
     private static final Pattern TAX = words("mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cccd|can cuoc");
     private static final Pattern COMPANY = words("doanh nghiep|cong ty|cty|chi nhanh");
@@ -52,6 +52,9 @@ record ChatRoute(Kind kind, String code, List<String> businessCodes) {
         if (mode == AiChatService.Mode.GENERAL) return of(Kind.CHAT);
         if (mode == AiChatService.Mode.INTERNAL) return of(Kind.DOCUMENTS);
         if (NO_LOOKUP.matcher(q).find()) return of(Kind.CHAT);
+        if (com.accoffice.ai.orchestrator.AiToolIntentParser.parse(text).isPresent()) {
+            return new ChatRoute(Kind.WORKFLOW, text);
+        }
         List<String> codes = CODE.matcher(text).results().map(MatchResult::group).distinct().toList();
         boolean bare = codesOnly(text);
         if (bare) {

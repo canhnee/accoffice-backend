@@ -1,6 +1,7 @@
 package com.accoffice.ai.chat;
 
 import com.accoffice.ai.config.AiProperties;
+import com.accoffice.ai.orchestrator.AiToolOrchestrator;
 import com.accoffice.einvoice.service.InvoiceAlbumService;
 import com.accoffice.ai.gateway.AiGatewayClient;
 import com.accoffice.ai.rag.AiKnowledgeService;
@@ -41,6 +42,7 @@ public class AiChatService {
     private final ObjectMapper mapper;
     private final BusinessLookup businessLookup;
     private final InvoiceAlbumService albums;
+    private final AiToolOrchestrator orchestrator;
     private static final class Running {
         final long userId; final AtomicBoolean stopped; volatile java.io.InputStream body;
         Running(long userId, AtomicBoolean stopped) { this.userId=userId; this.stopped=stopped; }
@@ -60,8 +62,10 @@ public class AiChatService {
 
     public AiChatService(JdbcClient db, AiGatewayClient gateway, AiKnowledgeService knowledge,
                          AiUsageService usage, AiProperties properties, ObjectMapper mapper,
-                         PlatformTransactionManager manager, BusinessLookup businessLookup, InvoiceAlbumService albums) {
+                         PlatformTransactionManager manager, BusinessLookup businessLookup, InvoiceAlbumService albums,
+                         AiToolOrchestrator orchestrator) {
         this.albums=albums;
+        this.orchestrator=orchestrator;
         this.transactions = new TransactionTemplate(manager);
         this.db=db; this.gateway=gateway; this.knowledge=knowledge; this.usage=usage;
         this.properties=properties; this.mapper=mapper; this.businessLookup=businessLookup;
@@ -109,7 +113,7 @@ public class AiChatService {
 
     private static boolean isLocalOnly(ChatRoute.Kind kind) {
         return switch (kind) {
-            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, BUSINESS_FILTER -> true;
+            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
             default -> false;
         };
     }
@@ -228,6 +232,29 @@ public class AiChatService {
                 if (route.kind() == ChatRoute.Kind.BHXH) refs.addAll(knowledge.searchBhxh(route.code().isEmpty() ? input.content() : route.code(), 5));
                 else refs.addAll(knowledge.searchArticles(userId, route.code().isBlank() ? question : route.code(), 5));
                 refs.removeIf(ref -> !knowledge.isCurrent(ref));
+            }
+            if (route.kind() == ChatRoute.Kind.WORKFLOW) {
+                var orchResult = orchestrator.executeIfApplicable(
+                        userId,
+                        input.conversationId(),
+                        assistantId,
+                        question,
+                        stopped,
+                        stepKind -> safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", stepKind)))
+                );
+                if (orchResult.handled()) {
+                    model = "local-WORKFLOW";
+                    if (orchResult.exportPreview() != null && !stopped.get()) {
+                        safeSend(emitter, SseEmitter.event().name("export").data(orchResult.exportPreview()));
+                    }
+                    if (!stopped.get() && !orchResult.markdown().isBlank()) {
+                        if (safeSend(emitter, SseEmitter.event().name("delta").data(mapper.writeValueAsString(orchResult.markdown()))))
+                            answer.append(orchResult.markdown());
+                        else stopped.set(true);
+                    }
+                    completeAnswer(userId, requestId, assistantId, emitter, stopped.get(), answer.toString(), model, promptTokens, completionTokens, refs);
+                    return;
+                }
             }
             String direct = directAnswer(route, userId, input.conversationId(), refs, question, stopped);
             if (direct != null) {
@@ -639,6 +666,7 @@ public class AiChatService {
             case FEATURE_NAVIGATION -> navigateFeature(route.code().isBlank() ? question : route.code(), userId, refs);
             case PERSONAL_FILES -> personalFileCounts(userId, question);
             case BUSINESS_FILTER -> filterBusinessResults(userId, conversationId, question);
+            case WORKFLOW -> null;
             case FILE_SCOPE -> "Mình chỉ có thể đếm tệp trong [Tệp của tôi](/library?tool=personal) của tài khoản đang đăng nhập.";
             case INVOICE_SAMPLES -> invoiceSamples(route.code(), question);
             case DOCUMENTS -> !properties.isRagEnabled() ? "Tra cứu tài liệu nội bộ đang tắt."

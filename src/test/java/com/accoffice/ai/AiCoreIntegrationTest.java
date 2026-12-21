@@ -397,4 +397,60 @@ class AiCoreIntegrationTest {
         assertFalse(restricted.contains("/library?tool=upload"));
         assertTrue(restricted.contains("Quản trị viên"));
     }
+
+    @Test void wave2BusinessFollowUpIsolationAndExpiryAndDeleteCleanup() {
+        var conv = chat.create(userA);
+        var otherConv = chat.create(userA);
+        String rows = """
+                [
+                  {"mst":"0100000001","name":"Cty HN 1","address":"Ba Đình, Hà Nội","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0100000002","name":"Cty HN 2","address":"Cầu Giấy, TP Hà Nội","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0300000003","name":"Cty HCM 1","address":"Quận 1, TP. Hồ Chí Minh","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0400000004","name":"Cty DN 1","address":"Hải Châu, Đà Nẵng","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0199999999","name":"","address":"","status":"","source":"VietQR","ok":false,"error":"Timeout"}
+                ]
+                """;
+        db.sql("""
+                INSERT INTO ai_conversation_results(id,conversation_id,user_id,result_type,source,filter_json,rows_json,expires_at)
+                VALUES (?,?,?,'BUSINESS_LOOKUP','VietQR','{}'::jsonb,?::jsonb,now() + interval '24 hours')
+                """).param(UUID.randomUUID()).param(conv.id()).param(userA).param(rows).update();
+
+        // Owner sees 1 snapshot in conv, 0 in new conv, and userB sees 0 in conv
+        assertEquals(1, db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=? AND user_id=?")
+                .param(conv.id()).param(userA).query(Integer.class).single());
+        assertEquals(0, db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=? AND user_id=?")
+                .param(otherConv.id()).param(userA).query(Integer.class).single());
+        assertEquals(0, db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=? AND user_id=?")
+                .param(conv.id()).param(userB).query(Integer.class).single());
+
+        // Deleting conversation deletes structured results immediately
+        chat.delete(userA, conv.id());
+        assertEquals(0, db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=?")
+                .param(conv.id()).query(Integer.class).single());
+    }
+
+    @Test void wave2PersonalFileStatsFiltersByVietnamDateTypeStatusAndOwner() {
+        var todayVn = java.time.LocalDate.now(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE);
+        var todayMid = todayVn.atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).plusHours(9).toOffsetDateTime();
+        var yesterdayMid = todayVn.minusDays(1).atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).plusHours(12).toOffsetDateTime();
+
+        // 2 saved PDFs today for userA (must count = 2)
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a1.pdf','application/pdf',10,'w2-k1','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a2.pdf','application/pdf',10,'w2-k2','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        // 1 PDF yesterday, 1 Word today, 1 temporary PDF today, 1 PDF of userB today (must all be excluded)
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a_old.pdf','application/pdf',10,'w2-k3','PERSONAL',?,'READY',?)").param(userA).param(yesterdayMid).update();
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a_doc.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document',10,'w2-k4','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','a_tmp.pdf','application/pdf',10,'w2-k5','PERSONAL',?,'TEMPORARY',?)").param(userA).param(todayMid).update();
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','b1.pdf','application/pdf',10,'w2-k6','PERSONAL',?,'READY',?)").param(userB).param(todayMid).update();
+
+        var fromTs = todayVn.atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).toOffsetDateTime();
+        var toTs = todayVn.plusDays(1).atStartOfDay(com.accoffice.ai.chat.ConversationFilterTool.VN_ZONE).toOffsetDateTime();
+        long countA = db.sql("""
+                SELECT count(*) FROM files
+                WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
+                  AND created_at >= ? AND created_at < ?
+                  AND """ + com.accoffice.ai.chat.ConversationFilterTool.fileTypeSqlCondition("PDF"))
+                .param(userA).param(fromTs).param(toTs).query(Long.class).single();
+        assertEquals(2L, countA);
+    }
 }

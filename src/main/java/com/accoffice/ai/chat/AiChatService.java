@@ -103,6 +103,7 @@ public class AiChatService {
 
     public void delete(long userId, UUID id) {
         requireConversation(userId,id);
+        db.sql("DELETE FROM ai_conversation_results WHERE conversation_id=? AND user_id=?").param(id).param(userId).update();
         db.sql("UPDATE ai_conversations SET deleted_at=now(),updated_at=now() WHERE id=? AND user_id=? AND deleted_at IS NULL").param(id).param(userId).update();
     }
 
@@ -144,7 +145,7 @@ public class AiChatService {
         }
         UUID userMessage=UUID.randomUUID(), assistantMessage=UUID.randomUUID();
         boolean localOnly = switch (route.kind()) {
-            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE -> true;
+            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, BUSINESS_FILTER -> true;
             default -> false;
         };
         db.sql("""
@@ -196,6 +197,7 @@ public class AiChatService {
                         route = switch (call.name()) {
                             case "feature_navigation" -> new ChatRoute(ChatRoute.Kind.FEATURE_NAVIGATION,
                                     call.query().isBlank() ? question : call.query());
+                            case "business_filter" -> new ChatRoute(ChatRoute.Kind.BUSINESS_FILTER, question);
                             case "knowledge" -> new ChatRoute(ChatRoute.Kind.DOCUMENTS,
                                     (continuation ? prior + " " : "") + (call.query().isBlank() ? question : call.query()));
                             case "bhxh" -> ChatRoute.of(ChatRoute.Kind.BHXH);
@@ -222,7 +224,7 @@ public class AiChatService {
                 else refs.addAll(knowledge.searchArticles(userId, route.code().isBlank() ? question : route.code(), 5));
                 refs.removeIf(ref -> !knowledge.isCurrent(ref));
             }
-            String direct = directAnswer(route, userId, refs, question, stopped);
+            String direct = directAnswer(route, userId, input.conversationId(), refs, question, stopped);
             if (direct != null) {
                 // Return exact registry values without sending identifiers to the model for this turn.
                 model = "local-" + route.kind().name();
@@ -533,18 +535,66 @@ public class AiChatService {
 
     private static final String ALBUM_LINK = "[Mở album mẫu hóa đơn và báo giá](/einvoice)";
 
-    private String personalFileCounts(long userId) {
-        // Count file records across folders, not versions, uploads or shared files.
-        return db.sql("""
-                SELECT count(*) FILTER (WHERE status='READY') AS saved,
-                       count(*) FILTER (WHERE status='TEMPORARY') AS temporary,
-                       count(*) FILTER (WHERE status='TRASH') AS trash
-                FROM files
-                WHERE scope='PERSONAL' AND owner_id=? AND status IN ('READY','TEMPORARY','TRASH')
-                """).param(userId).query((rs, row) ->
-                "Bạn đã lưu **" + rs.getLong("saved") + " tệp** trong [Tệp của tôi](/library?tool=personal)."
-                + "\n\nĐếm riêng: " + rs.getLong("temporary") + " tệp tạm và " + rs.getLong("trash") + " tệp trong thùng rác."
-                ).single();
+    private String personalFileCounts(long userId, String question) {
+        var todayVn = java.time.LocalDate.now(ConversationFilterTool.VN_ZONE);
+        var criteria = ConversationFilterTool.parsePersonalFileCriteria(question, todayVn);
+        if (!criteria.filtered()) {
+            // Count file records across folders, not versions, uploads or shared files.
+            return db.sql("""
+                    SELECT count(*) FILTER (WHERE status='READY') AS saved,
+                           count(*) FILTER (WHERE status='TEMPORARY') AS temporary,
+                           count(*) FILTER (WHERE status='TRASH') AS trash
+                    FROM files
+                    WHERE scope='PERSONAL' AND owner_id=? AND status IN ('READY','TEMPORARY','TRASH')
+                    """).param(userId).query((rs, row) ->
+                    "Bạn đã lưu **" + rs.getLong("saved") + " tệp** trong [Tệp của tôi](/library?tool=personal)."
+                    + "\n\nĐếm riêng: " + rs.getLong("temporary") + " tệp tạm và " + rs.getLong("trash") + " tệp trong thùng rác."
+                    ).single();
+        }
+        String typeCond = ConversationFilterTool.fileTypeSqlCondition(criteria.fileType());
+        var nowVn = java.time.OffsetDateTime.now(ConversationFilterTool.VN_ZONE)
+                .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
+        String typeDesc = criteria.fileTypeLabel() == null ? "tệp" : "tệp " + criteria.fileTypeLabel();
+        String dateDesc = criteria.dateLabel() == null ? "mọi thời điểm" : criteria.dateLabel();
+
+        long count;
+        long missingDate;
+        if (criteria.fromDate() != null && criteria.toDateExclusive() != null) {
+            var fromTs = criteria.fromDate().atStartOfDay(ConversationFilterTool.VN_ZONE).toOffsetDateTime();
+            var toTs = criteria.toDateExclusive().atStartOfDay(ConversationFilterTool.VN_ZONE).toOffsetDateTime();
+            var stats = db.sql("""
+                    SELECT count(*) FILTER (WHERE created_at IS NOT NULL AND created_at >= ? AND created_at < ?) AS matched,
+                           count(*) FILTER (WHERE created_at IS NULL) AS missing_date
+                    FROM files
+                    WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
+                    AND """ + typeCond)
+                    .param(fromTs).param(toTs).param(userId)
+                    .query((rs, row) -> new long[]{rs.getLong("matched"), rs.getLong("missing_date")})
+                    .single();
+            count = stats[0];
+            missingDate = stats[1];
+        } else {
+            count = db.sql("""
+                    SELECT count(*) AS matched
+                    FROM files
+                    WHERE scope='PERSONAL' AND owner_id=? AND status='READY' AND deleted_at IS NULL
+                    AND """ + typeCond)
+                    .param(userId).query(Long.class).single();
+            missingDate = 0;
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("Bạn có **").append(count).append(" ").append(typeDesc).append("** đã lưu trong phạm vi [Tệp của tôi](/library?tool=personal)");
+        if (criteria.dateLabel() != null) {
+            sb.append(" tải lên trong khoảng **").append(dateDesc).append("**");
+        }
+        sb.append(".\n\n")
+                .append("- Tiêu chí: ").append(typeDesc).append(" · ").append(dateDesc).append(" (giờ Việt Nam, không tính tệp tạm, thùng rác hoặc tệp của người khác).\n")
+                .append("- Nguồn: Cơ sở dữ liệu AccOffice · Thống kê lúc ").append(nowVn).append(".");
+        if (missingDate > 0) {
+            sb.append("\n- Lưu ý: Có ").append(missingDate).append(" tệp thiếu dữ liệu ngày tải lên nên chưa được tính vào khoảng ngày này.");
+        }
+        return sb.toString();
     }
 
     private String invoiceSamples(String query, String question) {
@@ -562,7 +612,7 @@ public class AiChatService {
                 + "\n\n" + ALBUM_LINK;
     }
 
-    private String directAnswer(ChatRoute route, long userId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
+    private String directAnswer(ChatRoute route, long userId, UUID conversationId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
         return switch (route.kind()) {
             case CHAT -> null;
             case VAT -> VatTool.calculate(question);
@@ -570,7 +620,8 @@ public class AiChatService {
             case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
                     + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;
             case FEATURE_NAVIGATION -> navigateFeature(route.code().isBlank() ? question : route.code(), userId, refs);
-            case PERSONAL_FILES -> personalFileCounts(userId);
+            case PERSONAL_FILES -> personalFileCounts(userId, question);
+            case BUSINESS_FILTER -> filterBusinessResults(userId, conversationId, question);
             case FILE_SCOPE -> "Mình chỉ có thể đếm tệp trong [Tệp của tôi](/library?tool=personal) của tài khoản đang đăng nhập.";
             case INVOICE_SAMPLES -> invoiceSamples(route.code(), question);
             case DOCUMENTS -> !properties.isRagEnabled() ? "Tra cứu tài liệu nội bộ đang tắt."
@@ -586,13 +637,127 @@ public class AiChatService {
             case PERSONAL -> lookupTax(route.code(), true, userId);
             case BUSINESS -> {
                 var results = new StringJoiner("\n\n");
+                var structured = new ArrayList<ConversationFilterTool.BusinessRow>();
                 for (String code : route.businessCodes()) {
                     if (stopped.get()) break;
-                    results.add(lookupTax(code, false, userId));
+                    var row = lookupBusinessRow(code, userId);
+                    structured.add(row);
+                    results.add(formatBusinessRow(row));
+                }
+                if (!structured.isEmpty()) {
+                    saveBusinessResults(userId, conversationId, structured);
                 }
                 yield results.toString();
             }
         };
+    }
+
+    private ConversationFilterTool.BusinessRow lookupBusinessRow(String mst, long userId) {
+        try {
+            var biz = businessLookup.lookup(mst, userId);
+            String source = "cache".equals(biz.source()) ? "VietQR (bộ nhớ đệm trong 24 giờ)" : "VietQR (trực tiếp)";
+            return new ConversationFilterTool.BusinessRow(
+                    biz.mst(), biz.name(), biz.address(), biz.status(), source, true, "");
+        } catch (BusinessException ex) {
+            return new ConversationFilterTool.BusinessRow(
+                    mst, "", "", "", "VietQR", false, ex.getMessage());
+        }
+    }
+
+    private String formatBusinessRow(ConversationFilterTool.BusinessRow row) {
+        if (!row.ok()) {
+            return "Không tra cứu được MST " + row.mst() + " từ dịch vụ ngoài (VietQR). " + row.error()
+                    + " Hệ thống không tự suy đoán thông tin doanh nghiệp và không tra cứu trên web.";
+        }
+        return "**" + row.mst() + " · " + row.name() + "**\n"
+                + "- Địa chỉ: " + (row.address().isBlank() ? "Không có" : row.address()) + "\n"
+                + "- Trạng thái: " + (row.status().isBlank() ? "Không có" : row.status()) + "\n"
+                + "- Nguồn: " + row.source();
+    }
+
+    private void saveBusinessResults(long userId, UUID conversationId, List<ConversationFilterTool.BusinessRow> rows) {
+        try {
+            String rowsJson = mapper.writeValueAsString(rows);
+            db.sql("""
+                    INSERT INTO ai_conversation_results(id, conversation_id, user_id, result_type, source, filter_json, rows_json, expires_at)
+                    VALUES (?, ?, ?, 'BUSINESS_LOOKUP', 'VietQR / bộ nhớ đệm 24 giờ', '{}'::jsonb, ?::jsonb, now() + interval '24 hours')
+                    """).param(UUID.randomUUID()).param(conversationId).param(userId).param(rowsJson).update();
+        } catch (Exception ignored) { /* Do not break lookup response if structured snapshot fails. */ }
+    }
+
+    private String filterBusinessResults(long userId, UUID conversationId, String question) {
+        var latest = db.sql("""
+                SELECT source, rows_json::text AS rows_text, created_at, expires_at
+                FROM ai_conversation_results
+                WHERE conversation_id=? AND user_id=? AND result_type='BUSINESS_LOOKUP'
+                ORDER BY created_at DESC LIMIT 1
+                """).param(conversationId).param(userId)
+                .query((rs, n) -> new Object[]{
+                        rs.getString("source"),
+                        rs.getString("rows_text"),
+                        rs.getObject("created_at", OffsetDateTime.class),
+                        rs.getObject("expires_at", OffsetDateTime.class)
+                }).optional();
+        if (latest.isEmpty()) {
+            return "Chưa có danh sách doanh nghiệp nào được tra trong cuộc trò chuyện này. Bạn hãy gửi danh sách MST (tối đa "
+                    + ChatRoute.MAX_BUSINESS_CODES + " mã) để mình tra trước nhé.";
+        }
+        Object[] snap = latest.get();
+        OffsetDateTime expiresAt = (OffsetDateTime) snap[3];
+        if (expiresAt.isBefore(OffsetDateTime.now())) {
+            return "Kết quả tra cứu MST trước đó đã hết hạn. Bạn vui lòng gửi lại danh sách MST để mình tra mới nhé.";
+        }
+        var filter = ConversationFilterTool.parseBusinessFilter(question);
+        if (filter == null) {
+            return "Bạn muốn lọc danh sách doanh nghiệp vừa tra theo tiêu chí nào? Ví dụ: “ở Hà Nội”, “ở TP.HCM”, “đang hoạt động” hoặc “mã lỗi”.";
+        }
+        List<ConversationFilterTool.BusinessRow> rows;
+        try {
+            rows = mapper.readValue((String) snap[1],
+                    mapper.getTypeFactory().constructCollectionType(List.class, ConversationFilterTool.BusinessRow.class));
+        } catch (Exception ex) {
+            return "Không đọc được dữ liệu kết quả tra cứu trước đó. Bạn vui lòng gửi lại danh sách MST.";
+        }
+        var okRows = rows.stream().filter(ConversationFilterTool.BusinessRow::ok).toList();
+        var errorRows = rows.stream().filter(r -> !r.ok()).toList();
+        var matched = switch (filter.kind()) {
+            case "ERROR" -> errorRows;
+            case "STATUS" -> okRows.stream()
+                    .filter(r -> AiKnowledgeService.fold(r.status()).contains(filter.value())).toList();
+            default -> okRows.stream()
+                    .filter(r -> ConversationFilterTool.matchesLocation(r, filter.value())).toList();
+        };
+        OffsetDateTime createdAt = (OffsetDateTime) snap[2];
+        String timeVn = createdAt.atZoneSameInstant(ConversationFilterTool.VN_ZONE)
+                .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
+
+        StringBuilder out = new StringBuilder();
+        if ("ERROR".equals(filter.kind())) {
+            out.append("Có **").append(errorRows.size()).append("/").append(rows.size()).append(" mã** tra cứu lỗi trước đó:\n");
+        } else {
+            out.append("Có **").append(matched.size()).append("/").append(okRows.size())
+                    .append(" doanh nghiệp tra thành công** khớp tiêu chí **").append(filter.label()).append("**:\n");
+        }
+        if (matched.isEmpty()) {
+            out.append("- Không có dòng nào khớp tiêu chí này.\n");
+        } else {
+            for (var r : matched) {
+                if (r.ok()) {
+                    out.append("- **").append(r.mst()).append("** · ").append(r.name())
+                            .append(" — ").append(r.address().isBlank() ? "Chưa có địa chỉ" : r.address()).append("\n");
+                } else {
+                    out.append("- **").append(r.mst()).append("** — Lỗi: ").append(r.error()).append("\n");
+                }
+            }
+        }
+        if (!"ERROR".equals(filter.kind()) && !errorRows.isEmpty()) {
+            out.append("\n**Lưu ý mã lỗi (").append(errorRows.size()).append("):** ");
+            out.append(String.join("; ", errorRows.stream()
+                    .map(r -> r.mst() + " (" + (r.error().isBlank() ? "không tra được" : r.error()) + ")").toList()));
+            out.append("\n");
+        }
+        out.append("\n- Nguồn: ").append(snap[0]).append(" · Thời điểm tra: ").append(timeVn).append(" (giờ Việt Nam).");
+        return out.toString().strip();
     }
 
     private String lookupTax(String mst, boolean isPersonal, long userId) {

@@ -3,6 +3,8 @@ package com.accoffice.ai.orchestrator;
 import com.accoffice.ai.orchestrator.OrchestratorContracts.ExportScope;
 import com.accoffice.ai.orchestrator.OrchestratorContracts.StepType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -30,10 +32,60 @@ class AiToolIntentParserTest {
         assertEquals(ExportScope.AUTO, auto.steps().get(0).exportScope());
 
         var root = AiToolIntentParser.parse("Xuất danh sách gốc ra Excel").orElseThrow();
+        assertEquals(StepType.PREPARE_EXPORT, root.steps().get(0).type());
         assertEquals(ExportScope.ROOT, root.steps().get(0).exportScope());
 
         var filtered = AiToolIntentParser.parse("Xuất các công ty vừa lọc ra Excel").orElseThrow();
+        assertEquals(StepType.PREPARE_EXPORT, filtered.steps().get(0).type());
         assertEquals(ExportScope.FILTERED, filtered.steps().get(0).exportScope());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "Lọc công ty ở Hà Nội rồi xuất Excel",
+            "Xuất các công ty ở Hà Nội ra Excel",
+            "Xuất file Excel các công ty ở Hà Nội",
+            "Từ danh sách gốc, lọc công ty ở Hà Nội rồi xuất Excel",
+            "Loc cong ty o Ha Noi roi xuat Excel",
+            "Trong số đó chỉ lấy công ty đang hoạt động rồi xuất Excel"
+    })
+    void parsesFilterBeforeOrAfterExportAndWithoutDiacritics(String input) {
+        var plan = AiToolIntentParser.parse(input).orElseThrow();
+        assertEquals(2, plan.steps().size(), "Expected FILTER_BUSINESS + PREPARE_EXPORT for: " + input);
+        assertEquals(StepType.FILTER_BUSINESS, plan.steps().get(0).type());
+        assertEquals(StepType.PREPARE_EXPORT, plan.steps().get(1).type());
+        assertEquals(ExportScope.FILTERED, plan.steps().get(1).exportScope());
+    }
+
+    @Test
+    void detectsInputScopeForRootAndFollowUpFilters() {
+        var rootPlan = AiToolIntentParser.parse("Từ danh sách gốc, lọc công ty ở Hà Nội rồi xuất Excel").orElseThrow();
+        assertEquals(ExportScope.ROOT, rootPlan.steps().get(0).exportScope());
+
+        var followUpPlan = AiToolIntentParser.parse("Trong số đó chỉ lấy công ty đang hoạt động rồi xuất Excel").orElseThrow();
+        assertEquals(ExportScope.FILTERED, followUpPlan.steps().get(0).exportScope());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "Tra MST cá nhân 0123456789 rồi xuất Excel",
+            "Tra số điện thoại 0912345678 rồi xuất Excel",
+            "Tra CCCD 012345678901 rồi xuất Excel",
+            "Xuất danh sách các file cá nhân ra Excel",
+            "Xuất danh sách tài khoản người dùng ra Excel"
+    })
+    void blocksUnsupportedOrPersonalSourcesNeverCallingBusinessLookupOrExport(String input) {
+        var plan = AiToolIntentParser.parse(input).orElseThrow();
+        assertEquals(1, plan.steps().size());
+        assertEquals(StepType.UNSUPPORTED_DATA_SOURCE, plan.steps().get(0).type(),
+                "Must NOT route to LOOKUP_BUSINESS or PREPARE_EXPORT for: " + input);
+    }
+
+    @Test
+    void clarifiesInsteadOfDroppingUnparseableFilterCondition() {
+        var plan = AiToolIntentParser.parse("Xuất các công ty có mã ngành xây dựng ra Excel").orElseThrow();
+        // Either FILTER_BUSINESS (which halts with unsupportedCriteria) or CLARIFY_REQUEST — NEVER bare PREPARE_EXPORT
+        assertNotEquals(StepType.PREPARE_EXPORT, plan.steps().get(0).type());
     }
 
     @Test
@@ -52,14 +104,6 @@ class AiToolIntentParserTest {
         assertTrue(AiToolIntentParser.parse("File Excel là gì?").isEmpty());
         assertTrue(AiToolIntentParser.parse("Không xuất Excel nữa").isEmpty());
         assertTrue(AiToolIntentParser.parse("Chức năng xuất Excel ở đâu?").isEmpty());
-    }
-
-    @Test
-    void parsesFollowUpFilterAndExport() {
-        var plan = AiToolIntentParser.parse("Lọc công ty ở Hà Nội rồi xuất Excel").orElseThrow();
-        assertEquals(2, plan.steps().size());
-        assertEquals(StepType.FILTER_BUSINESS, plan.steps().get(0).type());
-        assertEquals(StepType.PREPARE_EXPORT, plan.steps().get(1).type());
-        assertEquals(ExportScope.FILTERED, plan.steps().get(1).exportScope());
+        assertTrue(AiToolIntentParser.parse("Hôm nay tôi đã tải lên bao nhiêu file PDF?").isEmpty());
     }
 }

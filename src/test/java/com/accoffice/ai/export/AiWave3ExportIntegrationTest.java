@@ -123,6 +123,67 @@ class AiWave3ExportIntegrationTest {
     }
 
     @Test
+    void reviewRegressionVariantsProduceExactXlsxRowsAndRejectWrongSources() throws Exception {
+        long u1 = createUser("rev");
+        UUID conv = createConversation(u1);
+
+        List<ConversationFilterTool.BusinessRow> rootRows = List.of(
+                new ConversationFilterTool.BusinessRow("0100000001", "Cty A HN", "Số 1, Hà Nội", "Đang hoạt động", "VietQR", true, ""),
+                new ConversationFilterTool.BusinessRow("0100000002", "Cty B HN", "Số 2, Hà Nội", "Tạm ngừng", "VietQR", true, ""),
+                new ConversationFilterTool.BusinessRow("0100000003", "Cty C HCM", "Số 3, TP. Hồ Chí Minh", "Đang hoạt động", "VietQR", true, ""),
+                new ConversationFilterTool.BusinessRow("0100000004", "Cty D DN", "Số 4, Đà Nẵng", "Đang hoạt động", "VietQR", true, ""),
+                new ConversationFilterTool.BusinessRow("0199999999", "", "", "", "VietQR", false, "Không tìm thấy")
+        );
+        snapshotStore.saveSnapshot(u1, conv, "BUSINESS_LOOKUP", "VietQR / bộ nhớ đệm 24 giờ",
+                Map.of("scope", "ROOT"), rootRows, null);
+
+        // 1. Wrong sources MUST be refused and NEVER preview old MST rows
+        for (String bad : List.of(
+                "Tra MST cá nhân 0123456789 rồi xuất Excel",
+                "Tra số điện thoại 0912345678 rồi xuất Excel",
+                "Tra CCCD 012345678901 rồi xuất Excel",
+                "Xuất danh sách các file cá nhân ra Excel"
+        )) {
+            var res = orchestrator.executeIfApplicable(u1, conv, null, bad, new AtomicBoolean(), k -> {});
+            assertTrue(res.handled());
+            assertNull(res.exportPreview(), "Must NOT create preview for: " + bad);
+        }
+
+        // 2. Filter variants MUST each produce exact 2 Hanoi rows in actual XLSX
+        for (String query : List.of(
+                "Xuất các công ty ở Hà Nội ra Excel",
+                "Từ danh sách gốc, lọc công ty ở Hà Nội rồi xuất Excel",
+                "Loc cong ty o Ha Noi roi xuat Excel"
+        )) {
+            var res = orchestrator.executeIfApplicable(u1, conv, null, query, new AtomicBoolean(), k -> {});
+            assertNotNull(res.exportPreview(), "Expected preview for: " + query);
+            assertEquals(2, res.exportPreview().rowCount(), "Expected 2 rows for: " + query);
+            var ready = exportService.confirm(u1, res.exportPreview().id());
+            var dl = exportService.download(u1, ready.id());
+            try (var wb = new XSSFWorkbook(dl.resource().getInputStream())) {
+                var s = wb.getSheet("Danh sách doanh nghiệp");
+                assertEquals("0100000001", s.getRow(2).getCell(1).getStringCellValue());
+                assertEquals("0100000002", s.getRow(3).getCell(1).getStringCellValue());
+                assertNull(s.getRow(4));
+            }
+        }
+
+        // 3. Follow-up refinement after Hanoi filter MUST produce exact 1 active Hanoi row (0100000001)
+        var refine = orchestrator.executeIfApplicable(
+                u1, conv, null, "Trong số đó chỉ lấy công ty đang hoạt động rồi xuất Excel", new AtomicBoolean(), k -> {}
+        );
+        assertNotNull(refine.exportPreview());
+        assertEquals(1, refine.exportPreview().rowCount());
+        var readyRefine = exportService.confirm(u1, refine.exportPreview().id());
+        var dlRefine = exportService.download(u1, readyRefine.id());
+        try (var wb = new XSSFWorkbook(dlRefine.resource().getInputStream())) {
+            var s = wb.getSheet("Danh sách doanh nghiệp");
+            assertEquals("0100000001", s.getRow(2).getCell(1).getStringCellValue());
+            assertNull(s.getRow(3));
+        }
+    }
+
+    @Test
     void expiredSnapshotAndExpiredExportAreRejected() {
         long u1 = createUser("exp");
         UUID conv = createConversation(u1);

@@ -19,7 +19,9 @@ public final class OrchestratorContracts {
         LOOKUP_BUSINESS,
         FILTER_BUSINESS,
         PREPARE_EXPORT,
-        UNSUPPORTED_EXPORT_FORMAT
+        UNSUPPORTED_EXPORT_FORMAT,
+        UNSUPPORTED_DATA_SOURCE,
+        CLARIFY_REQUEST
     }
 
     public enum ExportScope {
@@ -47,6 +49,12 @@ public final class OrchestratorContracts {
         }
         public static ToolStep unsupportedExport(String format, String raw) {
             return new ToolStep(StepType.UNSUPPORTED_EXPORT_FORMAT, List.of(), "", format, ExportScope.AUTO, raw);
+        }
+        public static ToolStep unsupportedDataSource(String reason, String raw) {
+            return new ToolStep(StepType.UNSUPPORTED_DATA_SOURCE, List.of(), reason, "", ExportScope.AUTO, raw);
+        }
+        public static ToolStep clarify(String question, String raw) {
+            return new ToolStep(StepType.CLARIFY_REQUEST, List.of(), question, "", ExportScope.AUTO, raw);
         }
     }
 

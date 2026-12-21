@@ -471,6 +471,27 @@ class AiCoreIntegrationTest {
         assertTrue(notHnReply.contains("**2/4 doanh nghiệp tra thành công**"));
         assertTrue(notHnReply.contains("Cty HCM 1") && notHnReply.contains("Cty DN 1"));
         assertFalse(notHnReply.contains("Cty HN 1"));
+
+        // Combined INCLUDE + EXCLUDE on root set + chained follow-up on the saved subset
+        String hnNotHcm = (String) filterMethod.invoke(target, userA, conv.id(), "Trong danh sách gốc công ty nào ở Hà Nội nhưng không ở TP.HCM?");
+        assertTrue(hnNotHcm.contains("**2/4 doanh nghiệp tra thành công**"));
+        assertTrue(hnNotHcm.contains("Cty HN 1") && hnNotHcm.contains("Cty HN 2"));
+        assertFalse(hnNotHcm.contains("Cty DN 1"));
+        String hnNotHcmActive = (String) filterMethod.invoke(target, userA, conv.id(), "Trong số đó công ty nào đang hoạt động?");
+        assertTrue(hnNotHcmActive.contains("**1/2 doanh nghiệp tra thành công**"));
+        assertTrue(hnNotHcmActive.contains("Cty HN 1"));
+        assertFalse(hnNotHcmActive.contains("Cty HN 2"));
+
+        // OR + NOT combination
+        String orNotHcm = (String) filterMethod.invoke(target, userA, conv.id(), "Trong danh sách gốc công ty nào ở Hà Nội hoặc Đà Nẵng nhưng không ở TP.HCM?");
+        assertTrue(orNotHcm.contains("**3/4 doanh nghiệp tra thành công**"));
+
+        // Unclear exclusion MUST NOT overwrite saved subset
+        int beforeBad = db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=?").param(conv.id()).query(Integer.class).single();
+        String badReply = (String) filterMethod.invoke(target, userA, conv.id(), "Công ty nào ở Hà Nội ngoại trừ?");
+        assertTrue(badReply.contains("chưa hỗ trợ"));
+        int afterBad = db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=?").param(conv.id()).query(Integer.class).single();
+        assertEquals(beforeBad, afterBad);
     }
 
     @Test void wave2PersonalFileStatsFiltersByVietnamDateTypeStatusAndOwner() throws Exception {
@@ -514,15 +535,22 @@ class AiCoreIntegrationTest {
         assertTrue(invalidDateReply.contains("31/02/2026"));
         assertTrue(invalidDateReply.contains("không hợp lệ"));
 
-        // Exact extension vs group & negation NOT
+        // Exact extension vs group & INCLUDE+EXCLUDE NOT combinations
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','clip.mov','video/quicktime',10,'w2-mov','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','clip.mp4','video/mp4',10,'w2-mp4','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
         db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','pic.png','image/png',10,'w2-png','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
-        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MP4?")).contains("**0 tệp MP4**"));
+        db.sql("INSERT INTO files(section,name,mime,size,minio_key,scope,owner_id,status,created_at) VALUES ('personal','pic.jpg','image/jpeg',10,'w2-jpg','PERSONAL',?,'READY',?)").param(userA).param(todayMid).update();
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MP4?")).contains("**1 tệp MP4**"));
         assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file MOV?")).contains("**1 tệp MOV**"));
-        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file video?")).contains("**1 tệp video**"));
-        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file JPG?")).contains("**0 tệp JPG/JPEG**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file video?")).contains("**2 tệp video**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file JPG?")).contains("**1 tệp JPG/JPEG**"));
         assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file PNG?")).contains("**1 tệp PNG**"));
-        // Today saved files for userA: a1.pdf, a2.pdf, a_doc.docx, clip.mov, pic.png (5 total; 3 are NOT PDF)
-        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file không phải PDF?")).contains("**3 tệp không phải PDF**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file ảnh?")).contains("**2 tệp ảnh**"));
+        // Group INCLUDE + specific extension EXCLUDE
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi có bao nhiêu file ảnh không phải PNG?")).contains("**1 tệp ảnh không phải PNG**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi có bao nhiêu file video không phải MP4?")).contains("**1 tệp video không phải MP4**"));
+        // Today saved files for userA: a1.pdf, a2.pdf, a_doc.docx, clip.mov, clip.mp4, pic.png, pic.jpg (7 total; 5 are NOT PDF)
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file không phải PDF?")).contains("**5 tệp không phải PDF**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi có bao nhiêu file trừ PDF?")).contains("**5 tệp không phải PDF**"));
     }
 }

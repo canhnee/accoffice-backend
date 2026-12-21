@@ -8,48 +8,85 @@ import static org.junit.jupiter.api.Assertions.*;
 class ConversationFilterToolTest {
 
     @Test
-    void parsesSingleAndOrLocationsAndErrors() {
+    void parsesSingleOrAndIncludeExcludeLocationsAndErrors() {
         var hn = ConversationFilterTool.parseBusinessFilter("Trong số đó công ty nào ở Hà Nội?");
         assertNotNull(hn);
-        assertEquals(List.of("ha noi"), hn.addressKeys());
-        assertNull(hn.statusKey());
+        assertEquals(List.of("ha noi"), hn.includeAddressKeys());
+        assertTrue(hn.excludeAddressKeys().isEmpty());
+        assertNull(hn.includeStatusKey());
 
         var orCities = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội hoặc Đà Nẵng?");
         assertNotNull(orCities);
-        assertEquals(List.of("ha noi", "da nang"), orCities.addressKeys());
+        assertEquals(List.of("ha noi", "da nang"), orCities.includeAddressKeys());
+        assertTrue(orCities.excludeAddressKeys().isEmpty());
 
         var errWithCity = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội bị lỗi tra cứu?");
         assertNotNull(errWithCity);
         assertTrue(errWithCity.onlyErrors());
-        assertEquals(List.of("ha noi"), errWithCity.addressKeys());
+        assertEquals(List.of("ha noi"), errWithCity.includeAddressKeys());
 
         var rootAsk = ConversationFilterTool.parseBusinessFilter("Trong danh sách gốc công ty nào ở TP.HCM?");
         assertNotNull(rootAsk);
         assertTrue(rootAsk.useRootSet());
-        assertEquals(List.of("ho chi minh"), rootAsk.addressKeys());
+        assertEquals(List.of("ho chi minh"), rootAsk.includeAddressKeys());
 
         var notHn = ConversationFilterTool.parseBusinessFilter("Công ty nào không ở Hà Nội?");
         assertNotNull(notHn);
-        assertTrue(notHn.negateLocation());
-        assertEquals(List.of("ha noi"), notHn.addressKeys());
+        assertTrue(notHn.includeAddressKeys().isEmpty());
+        assertEquals(List.of("ha noi"), notHn.excludeAddressKeys());
+
+        var hnNotHcm = ConversationFilterTool.parseBusinessFilter("Trong danh sách gốc công ty nào ở Hà Nội nhưng không ở TP.HCM?");
+        assertNotNull(hnNotHcm);
+        assertTrue(hnNotHcm.useRootSet());
+        assertEquals(List.of("ha noi"), hnNotHcm.includeAddressKeys());
+        assertEquals(List.of("ho chi minh"), hnNotHcm.excludeAddressKeys());
+        assertTrue(hnNotHcm.unsupportedCriteria().isEmpty());
+
+        var orNotOne = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội hoặc Đà Nẵng nhưng không ở TP.HCM?");
+        assertNotNull(orNotOne);
+        assertEquals(List.of("ha noi", "da nang"), orNotOne.includeAddressKeys());
+        assertEquals(List.of("ho chi minh"), orNotOne.excludeAddressKeys());
+
+        var notTwoOr = ConversationFilterTool.parseBusinessFilter("Công ty nào không ở Hà Nội hoặc Đà Nẵng?");
+        assertNotNull(notTwoOr);
+        assertTrue(notTwoOr.includeAddressKeys().isEmpty());
+        assertEquals(List.of("ha noi", "da nang"), notTwoOr.excludeAddressKeys());
+
+        var notHnActive = ConversationFilterTool.parseBusinessFilter("Công ty nào không ở Hà Nội và đang hoạt động?");
+        assertNotNull(notHnActive);
+        assertEquals(List.of("ha noi"), notHnActive.excludeAddressKeys());
+        assertEquals("dang hoat dong", notHnActive.includeStatusKey());
+
+        var hnNotActive = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội và không đang hoạt động?");
+        assertNotNull(hnNotActive);
+        assertEquals(List.of("ha noi"), hnNotActive.includeAddressKeys());
+        assertEquals("dang hoat dong", hnNotActive.excludeStatusKey());
 
         var notActive = ConversationFilterTool.parseBusinessFilter("Trong số đó công ty nào không đang hoạt động?");
         assertNotNull(notActive);
-        assertTrue(notActive.negateStatus());
-        assertEquals("dang hoat dong", notActive.statusKey());
+        assertEquals("dang hoat dong", notActive.excludeStatusKey());
+        assertNull(notActive.includeStatusKey());
+
+        var contradiction = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội nhưng không ở Hà Nội?");
+        assertNotNull(contradiction);
+        assertFalse(contradiction.unsupportedCriteria().isEmpty());
+
+        var unclearExclude = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội ngoại trừ?");
+        assertNotNull(unclearExclude);
+        assertFalse(unclearExclude.unsupportedCriteria().isEmpty());
     }
 
     @Test
     void combinesMultipleBusinessConditionsAndNeverConfusesDnWithDaNang() {
         var combined = ConversationFilterTool.parseBusinessFilter("Trong số đó công ty nào ở Hà Nội đang hoạt động?");
         assertNotNull(combined);
-        assertEquals(List.of("ha noi"), combined.addressKeys());
-        assertEquals("dang hoat dong", combined.statusKey());
+        assertEquals(List.of("ha noi"), combined.includeAddressKeys());
+        assertEquals("dang hoat dong", combined.includeStatusKey());
 
         var dnAbbrev = ConversationFilterTool.parseBusinessFilter("Trong số các DN ở Hà Nội?");
         assertNotNull(dnAbbrev);
-        assertEquals(List.of("ha noi"), dnAbbrev.addressKeys());
-        assertFalse(dnAbbrev.addressKeys().contains("da nang"));
+        assertEquals(List.of("ha noi"), dnAbbrev.includeAddressKeys());
+        assertFalse(dnAbbrev.includeAddressKeys().contains("da nang"));
         assertTrue(ConversationFilterTool.isBusinessFollowUpQuestion("DN nào ở Hà Nội?"));
 
         var rowHn = new ConversationFilterTool.BusinessRow("0101", "A", "Ba Đình, Hà Nội", "Đang hoạt động", "VietQR", true, "");
@@ -60,32 +97,68 @@ class ConversationFilterToolTest {
     }
 
     @Test
-    void parsesMultiFileTypesMp4DateRangesInvalidDatesAndUnknownExtensions() {
+    void parsesIncludeExcludeFileTypesExactExtensionsDateRangesAndUnsupported() {
         LocalDate today = LocalDate.of(2026, 12, 21);
 
         var mp4 = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi tải bao nhiêu file MP4?", today);
-        assertEquals(List.of("MP4"), mp4.fileTypes());
-        assertFalse(mp4.negateFileTypes());
-        String mp4Sql = ConversationFilterTool.fileTypesSqlCondition(mp4.fileTypes(), mp4.negateFileTypes());
+        assertEquals(List.of("MP4"), mp4.includeFileTypes());
+        assertTrue(mp4.excludeFileTypes().isEmpty());
+        String mp4Sql = ConversationFilterTool.fileTypesSqlCondition(mp4.includeFileTypes(), mp4.excludeFileTypes());
         assertTrue(mp4Sql.contains("mp4") && !mp4Sql.contains("mov"));
 
         var jpg = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file JPG?", today);
-        assertEquals(List.of("JPG"), jpg.fileTypes());
-        String jpgSql = ConversationFilterTool.fileTypesSqlCondition(jpg.fileTypes(), jpg.negateFileTypes());
+        assertEquals(List.of("JPG"), jpg.includeFileTypes());
+        String jpgSql = ConversationFilterTool.fileTypesSqlCondition(jpg.includeFileTypes(), jpg.excludeFileTypes());
         assertTrue(jpgSql.contains("jpeg") && !jpgSql.contains("png"));
 
         var imgGroup = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file ảnh?", today);
-        assertEquals(List.of("IMAGE"), imgGroup.fileTypes());
-        assertTrue(ConversationFilterTool.fileTypesSqlCondition(imgGroup.fileTypes(), false).contains("png"));
+        assertEquals(List.of("IMAGE"), imgGroup.includeFileTypes());
+        assertTrue(ConversationFilterTool.fileTypesSqlCondition(imgGroup.includeFileTypes(), imgGroup.excludeFileTypes()).contains("png"));
+
+        // INCLUDE + EXCLUDE combinations (must NOT negate the whole list)
+        var imgNotPng = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi có bao nhiêu file ảnh không phải PNG?", today);
+        assertEquals(List.of("IMAGE"), imgNotPng.includeFileTypes());
+        assertEquals(List.of("PNG"), imgNotPng.excludeFileTypes());
+        assertTrue(imgNotPng.unsupportedCriteria().isEmpty());
+        String imgNotPngSql = ConversationFilterTool.fileTypesSqlCondition(imgNotPng.includeFileTypes(), imgNotPng.excludeFileTypes());
+        assertTrue(imgNotPngSql.contains("image/%") && imgNotPngSql.contains("AND (NOT "));
+
+        var videoNotMp4 = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi có bao nhiêu file video không phải MP4?", today);
+        assertEquals(List.of("VIDEO"), videoNotMp4.includeFileTypes());
+        assertEquals(List.of("MP4"), videoNotMp4.excludeFileTypes());
+        assertTrue(videoNotMp4.unsupportedCriteria().isEmpty());
+
+        var exceptPdf = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi có bao nhiêu file trừ PDF?", today);
+        assertTrue(exceptPdf.includeFileTypes().isEmpty());
+        assertEquals(List.of("PDF"), exceptPdf.excludeFileTypes());
+        assertTrue(exceptPdf.unsupportedCriteria().isEmpty());
+        assertFalse(exceptPdf.unsupportedCriteria().contains("định dạng .tru"));
 
         var notPdf = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file không phải PDF?", today);
-        assertEquals(List.of("PDF"), notPdf.fileTypes());
-        assertTrue(notPdf.negateFileTypes());
-        assertTrue(ConversationFilterTool.fileTypesSqlCondition(notPdf.fileTypes(), true).startsWith("(NOT "));
+        assertTrue(notPdf.includeFileTypes().isEmpty());
+        assertEquals(List.of("PDF"), notPdf.excludeFileTypes());
+        assertTrue(ConversationFilterTool.fileTypesSqlCondition(notPdf.includeFileTypes(), notPdf.excludeFileTypes()).startsWith("(NOT "));
+
+        var imgExceptPngGif = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file ảnh trừ PNG và GIF?", today);
+        assertEquals(List.of("IMAGE"), imgExceptPngGif.includeFileTypes());
+        assertEquals(List.of("PNG", "GIF"), imgExceptPngGif.excludeFileTypes());
+
+        var notPdfOnlyImg = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file không phải PDF chỉ tính ảnh?", today);
+        assertEquals(List.of("IMAGE"), notPdfOnlyImg.includeFileTypes());
+        assertEquals(List.of("PDF"), notPdfOnlyImg.excludeFileTypes());
+
+        var contradiction = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file PDF nhưng không phải PDF?", today);
+        assertFalse(contradiction.unsupportedCriteria().isEmpty());
+
+        var unclearNeg = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi có bao nhiêu file trừ?", today);
+        assertFalse(unclearNeg.unsupportedCriteria().isEmpty());
+
+        var unknownExc = ConversationFilterTool.parsePersonalFileCriteria("Hôm nay tôi có bao nhiêu file trừ PSD?", today);
+        assertTrue(unknownExc.unsupportedCriteria().contains("định dạng .psd"));
 
         var pdfAndWord = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file PDF và Word?", today);
-        assertEquals(List.of("PDF", "WORD"), pdfAndWord.fileTypes());
-        String sql = ConversationFilterTool.fileTypesSqlCondition(pdfAndWord.fileTypes());
+        assertEquals(List.of("PDF", "WORD"), pdfAndWord.includeFileTypes());
+        String sql = ConversationFilterTool.fileTypesSqlCondition(pdfAndWord.includeFileTypes(), pdfAndWord.excludeFileTypes());
         assertTrue(sql.contains("application/pdf") && sql.contains("word") && sql.contains(" OR "));
 
         var range = ConversationFilterTool.parsePersonalFileCriteria("Từ 01/12 đến 21/12 tôi tải bao nhiêu file?", today);

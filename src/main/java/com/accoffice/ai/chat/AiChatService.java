@@ -568,7 +568,7 @@ public class AiChatService {
                     + "\n\nĐếm riêng: " + rs.getLong("temporary") + " tệp tạm và " + rs.getLong("trash") + " tệp trong thùng rác."
                     ).single();
         }
-        String typeCond = ConversationFilterTool.fileTypesSqlCondition(criteria.fileTypes(), criteria.negateFileTypes());
+        String typeCond = ConversationFilterTool.fileTypesSqlCondition(criteria.includeFileTypes(), criteria.excludeFileTypes());
         var nowVn = java.time.OffsetDateTime.now(ConversationFilterTool.VN_ZONE)
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
         String typeDesc = criteria.describeTypes();
@@ -789,10 +789,11 @@ public class AiChatService {
                     if (missingAddr || missingStatus) {
                         missingMeta.add(r.mst());
                     } else {
-                        boolean okAddr = !filter.hasLocationFilter()
-                                || (ConversationFilterTool.matchesAnyLocation(r, filter.addressKeys()) ^ filter.negateLocation());
-                        boolean okStatus = !filter.hasStatusFilter()
-                                || (AiKnowledgeService.fold(r.status()).contains(filter.statusKey()) ^ filter.negateStatus());
+                        boolean okAddr = (!filter.hasIncludeLocationFilter() || ConversationFilterTool.matchesAnyLocation(r, filter.includeAddressKeys()))
+                                && (!filter.hasExcludeLocationFilter() || !ConversationFilterTool.matchesAnyLocation(r, filter.excludeAddressKeys()));
+                        String foldedStatus = AiKnowledgeService.fold(r.status());
+                        boolean okStatus = (!filter.hasIncludeStatusFilter() || foldedStatus.contains(filter.includeStatusKey()))
+                                && (!filter.hasExcludeStatusFilter() || !foldedStatus.contains(filter.excludeStatusKey()));
                         if (okAddr && okStatus) matchedErrors.add(r);
                     }
                 }
@@ -840,10 +841,15 @@ public class AiChatService {
         for (var r : okRows) {
             boolean missingAddr = filter.hasLocationFilter() && (r.address() == null || r.address().isBlank());
             boolean missingStatus = filter.hasStatusFilter() && (r.status() == null || r.status().isBlank());
+            String foldedStatus = AiKnowledgeService.fold(r.status());
             boolean okAddr = !filter.hasLocationFilter()
-                    || (!missingAddr && (ConversationFilterTool.matchesAnyLocation(r, filter.addressKeys()) ^ filter.negateLocation()));
+                    || (!missingAddr
+                        && (!filter.hasIncludeLocationFilter() || ConversationFilterTool.matchesAnyLocation(r, filter.includeAddressKeys()))
+                        && (!filter.hasExcludeLocationFilter() || !ConversationFilterTool.matchesAnyLocation(r, filter.excludeAddressKeys())));
             boolean okStatus = !filter.hasStatusFilter()
-                    || (!missingStatus && (AiKnowledgeService.fold(r.status()).contains(filter.statusKey()) ^ filter.negateStatus()));
+                    || (!missingStatus
+                        && (!filter.hasIncludeStatusFilter() || foldedStatus.contains(filter.includeStatusKey()))
+                        && (!filter.hasExcludeStatusFilter() || !foldedStatus.contains(filter.excludeStatusKey())));
             if (okAddr && okStatus) {
                 matched.add(r);
             } else if ((filter.hasLocationFilter() && missingAddr && (!filter.hasStatusFilter() || okStatus))

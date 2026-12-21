@@ -30,20 +30,38 @@ public final class ConversationFilterTool {
     public record BusinessFilter(
             boolean onlyErrors,
             boolean useRootSet,
-            List<String> addressKeys,
-            List<String> addressLabels,
-            boolean negateLocation,
-            String statusKey,
-            String statusLabel,
-            boolean negateStatus,
+            List<String> includeAddressKeys,
+            List<String> includeAddressLabels,
+            List<String> excludeAddressKeys,
+            List<String> excludeAddressLabels,
+            String includeStatusKey,
+            String includeStatusLabel,
+            String excludeStatusKey,
+            String excludeStatusLabel,
             List<String> unsupportedCriteria
     ) {
+        public boolean hasIncludeLocationFilter() {
+            return includeAddressKeys != null && !includeAddressKeys.isEmpty();
+        }
+
+        public boolean hasExcludeLocationFilter() {
+            return excludeAddressKeys != null && !excludeAddressKeys.isEmpty();
+        }
+
         public boolean hasLocationFilter() {
-            return addressKeys != null && !addressKeys.isEmpty();
+            return hasIncludeLocationFilter() || hasExcludeLocationFilter();
+        }
+
+        public boolean hasIncludeStatusFilter() {
+            return includeStatusKey != null && !includeStatusKey.isBlank();
+        }
+
+        public boolean hasExcludeStatusFilter() {
+            return excludeStatusKey != null && !excludeStatusKey.isBlank();
         }
 
         public boolean hasStatusFilter() {
-            return statusKey != null && !statusKey.isBlank();
+            return hasIncludeStatusFilter() || hasExcludeStatusFilter();
         }
 
         public boolean hasAnySupportedCondition() {
@@ -53,11 +71,17 @@ public final class ConversationFilterTool {
         public String describe() {
             List<String> parts = new ArrayList<>();
             if (onlyErrors) parts.add("mã tra cứu lỗi");
-            if (hasLocationFilter()) {
-                parts.add((negateLocation ? "không ở " : "địa chỉ tại ") + String.join(" hoặc ", addressLabels));
+            if (hasIncludeLocationFilter()) {
+                parts.add("địa chỉ tại " + String.join(" hoặc ", includeAddressLabels));
             }
-            if (hasStatusFilter()) {
-                parts.add((negateStatus ? "không thuộc " : "") + statusLabel);
+            if (hasExcludeLocationFilter()) {
+                parts.add("không ở " + String.join(" hoặc ", excludeAddressLabels));
+            }
+            if (hasIncludeStatusFilter()) {
+                parts.add(includeStatusLabel);
+            }
+            if (hasExcludeStatusFilter()) {
+                parts.add("không thuộc " + excludeStatusLabel);
             }
             return String.join(" và ", parts);
         }
@@ -68,19 +92,34 @@ public final class ConversationFilterTool {
             LocalDate fromDate,
             LocalDate toDateExclusive,
             String dateLabel,
-            List<String> fileTypes,
-            List<String> fileTypeLabels,
-            boolean negateFileTypes,
+            List<String> includeFileTypes,
+            List<String> includeFileTypeLabels,
+            List<String> excludeFileTypes,
+            List<String> excludeFileTypeLabels,
             String invalidDateRaw,
             List<String> unsupportedCriteria
     ) {
         public boolean hasFileTypeFilter() {
-            return fileTypes != null && !fileTypes.isEmpty();
+            return (includeFileTypes != null && !includeFileTypes.isEmpty())
+                    || (excludeFileTypes != null && !excludeFileTypes.isEmpty());
+        }
+
+        /** Combined list of all referenced type codes (for routing checks). */
+        public List<String> fileTypes() {
+            List<String> all = new ArrayList<>();
+            if (includeFileTypes != null) all.addAll(includeFileTypes);
+            if (excludeFileTypes != null) all.addAll(excludeFileTypes);
+            return all;
         }
 
         public String describeTypes() {
-            if (!hasFileTypeFilter()) return "tệp";
-            return (negateFileTypes ? "tệp không phải " : "tệp ") + String.join(" / ", fileTypeLabels);
+            boolean hasInc = includeFileTypes != null && !includeFileTypes.isEmpty();
+            boolean hasExc = excludeFileTypes != null && !excludeFileTypes.isEmpty();
+            if (!hasInc && !hasExc) return "tệp";
+            if (hasInc && !hasExc) return "tệp " + String.join(" / ", includeFileTypeLabels);
+            if (!hasInc) return "tệp không phải " + String.join(" / ", excludeFileTypeLabels);
+            return "tệp " + String.join(" / ", includeFileTypeLabels)
+                    + " không phải " + String.join(" / ", excludeFileTypeLabels);
         }
     }
 
@@ -203,21 +242,125 @@ public final class ConversationFilterTool {
     private static final Pattern UNKNOWN_FILE_EXT_AFTER_WORD = Pattern.compile(
             "\\b(?:file|tep|tap tin)\\s+(?:dinh dang\\s+)?\\.?([a-z][a-z0-9]{1,5})\\b"
     );
-    private static final Pattern FILE_NEGATION = Pattern.compile(
-            "\\b(khong phai|khong thuoc|khong la|ngoai tru|loai tru|tru file|tru tep|khac file|khac tep)\\b"
+    private static final Pattern FILE_EXCLUDE_TRIGGER = Pattern.compile(
+            "\\b(?:khong phai la|khong phai|khong thuoc|khong la|ngoai tru|loai tru|loai bo|bo qua|tru)\\b"
     );
-    private static final Pattern LOCATION_NEGATION = Pattern.compile(
-            "\\b(khong o|khong tai|khong nam o|khong phai o|khong phai tai|khong thuoc|ngoai tru|tru )\\b"
+    private static final Pattern FILE_INCLUDE_RESET = Pattern.compile(
+            "\\b(?:chi lay|chi dem|chi tinh|ma la|nhung la|con lai la)\\b"
     );
-    private static final Pattern STATUS_NEGATION = Pattern.compile(
-            "\\b(khong dang hoat dong|khong con hoat dong|khong hoat dong|khong phai dang hoat dong)\\b"
+    private static final Pattern LOCATION_EXCLUDE_TRIGGER = Pattern.compile(
+            "\\b(?:khong phai o|khong phai tai|khong nam o|khong o|khong tai|khong thuoc|ngoai tru|loai tru|tru)\\b"
+    );
+    private static final Pattern LOCATION_INCLUDE_RESET = Pattern.compile(
+            "(?:,\\s*|\\b(?:nhung|ma|con)\\s+)(?:o|tai)\\b"
+    );
+    private static final Pattern BIZ_STATUS_NEG_ACTIVE = Pattern.compile(
+            "\\b(?:khong dang hoat dong|khong con hoat dong|khong hoat dong|khong phai dang hoat dong)\\b"
+    );
+    private static final Pattern BIZ_STATUS_NEG_STOPPED = Pattern.compile(
+            "\\b(?:khong ngung hoat dong|khong tam ngung|khong bi dong)\\b"
+    );
+    private static final Pattern BIZ_STATUS_STOPPED = Pattern.compile(
+            "\\b(?:ngung hoat dong|tam ngung|da dong|nghi|giai the)\\b"
+    );
+    private static final Pattern BIZ_STATUS_ACTIVE = Pattern.compile(
+            "\\b(?:dang hoat dong|con hoat dong|hoat dong binh thuong)\\b"
     );
     private static final Set<String> NON_EXTENSION_WORDS = Set.of(
             "nao", "nay", "kia", "moi", "cu", "da", "tam", "lon", "nho", "cua", "cho", "va", "hoac",
             "hay", "co", "khong", "hom", "ngay", "tuan", "thang", "nam", "trong", "tren", "duoi",
             "o", "tai", "roi", "het", "duoc", "bi", "xoa", "luu", "len", "den", "tu", "bao",
-            "nhieu", "may", "can", "muon", "tim", "xem", "dem", "rieng", "chung", "noi", "bo"
+            "nhieu", "may", "can", "muon", "tim", "xem", "dem", "rieng", "chung", "noi", "bo",
+            "tru", "ngoai", "loai", "phai", "thuoc", "la", "khac", "chi", "lay", "tinh", "ma", "nhung"
     );
+    private static final Set<String> LOCATION_STOP_VALUES = Set.of(
+            "dau", "day", "tren", "so do", "danh sach", "danh sach goc", "ca hai", "tat ca"
+    );
+
+    private record PolaritySpan(boolean exclude, String text) {}
+    private record PolaritySplit(List<PolaritySpan> spans, boolean sawExcludeTrigger) {}
+
+    private static PolaritySplit splitByPolarity(String text, Pattern excludeTrigger, Pattern includeReset) {
+        List<PolaritySpan> spans = new ArrayList<>();
+        boolean sawExclude = false;
+        boolean inExclude = false;
+        int pos = 0;
+        int len = text.length();
+        while (pos < len) {
+            Matcher em = excludeTrigger.matcher(text).region(pos, len);
+            boolean hasExc = em.find();
+            int excStart = hasExc ? em.start() : len;
+
+            Matcher im = inExclude ? includeReset.matcher(text).region(pos, len) : null;
+            boolean hasInc = im != null && im.find();
+            int incStart = hasInc ? im.start() : len;
+
+            if (!hasExc && !hasInc) {
+                String tail = text.substring(pos).strip();
+                if (!tail.isEmpty()) spans.add(new PolaritySpan(inExclude, tail));
+                break;
+            }
+            if (hasExc && (!hasInc || excStart <= incStart)) {
+                String before = text.substring(pos, excStart).strip();
+                if (!before.isEmpty()) spans.add(new PolaritySpan(inExclude, before));
+                sawExclude = true;
+                inExclude = true;
+                pos = em.end();
+            } else {
+                String before = text.substring(pos, incStart).strip();
+                if (!before.isEmpty()) spans.add(new PolaritySpan(inExclude, before));
+                inExclude = false;
+                pos = im.end();
+            }
+        }
+        return new PolaritySplit(spans, sawExclude);
+    }
+
+    private static void extractLocations(String text, boolean isExcludeSpan, List<String> keys, List<String> labels) {
+        if (text == null || text.isBlank()) return;
+        boolean matchedCity = false;
+        for (var entry : CITY_ALIASES.entrySet()) {
+            for (String alias : entry.getValue()) {
+                if (Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(text).find()) {
+                    if (!keys.contains(entry.getKey())) {
+                        keys.add(entry.getKey());
+                        labels.add(CITY_LABELS.getOrDefault(entry.getKey(), entry.getKey()));
+                    }
+                    matchedCity = true;
+                    break;
+                }
+            }
+        }
+        if (matchedCity) return;
+
+        Matcher m = LOCATION_AFTER.matcher(text);
+        while (m.find()) {
+            String raw = m.group(1).strip();
+            if (!raw.isBlank() && !LOCATION_STOP_VALUES.contains(raw) && !keys.contains(raw)) {
+                keys.add(raw);
+                labels.add(raw);
+                matchedCity = true;
+            }
+        }
+        if (!matchedCity && isExcludeSpan) {
+            String candidate = text.replaceAll("[,?.;!]+", " ").strip();
+            candidate = candidate.replaceFirst("\\s+(?:va|hoac|hay|nhung|ma|bi loi|loi tra cuu)\\b.*$", "").strip();
+            if (candidate.length() >= 2 && candidate.length() <= 40 && !LOCATION_STOP_VALUES.contains(candidate) && !keys.contains(candidate)) {
+                keys.add(candidate);
+                labels.add(candidate);
+            }
+        }
+    }
+
+    private static void extractFileTypes(String text, List<String> codes, List<String> labels) {
+        if (text == null || text.isBlank()) return;
+        for (FileTypeRule rule : FILE_TYPE_RULES) {
+            if (rule.pattern().matcher(text).find() && !codes.contains(rule.code())) {
+                codes.add(rule.code());
+                labels.add(rule.label());
+            }
+        }
+    }
 
     private ConversationFilterTool() {}
 
@@ -229,42 +372,43 @@ public final class ConversationFilterTool {
         String q = AiKnowledgeService.fold(question);
         boolean onlyErrors = q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi|loi tra cuu)\\b.*");
         boolean useRootSet = ROOT_SET_PHRASE.matcher(q).find();
-        boolean negateLocation = LOCATION_NEGATION.matcher(q).find();
-        boolean negateStatus = STATUS_NEGATION.matcher(q).find();
 
-        String statusKey = null;
-        String statusLabel = null;
-        if (q.matches(".*\\b(ngung hoat dong|tam ngung|da dong|nghi|giai the)\\b.*")) {
-            statusKey = "ngung";
-            statusLabel = "trạng thái ngừng/tạm ngừng";
-        } else if (negateStatus || q.matches(".*\\b(dang hoat dong|con hoat dong|hoat dong binh thuong)\\b.*")) {
-            statusKey = "dang hoat dong";
-            statusLabel = "trạng thái đang hoạt động";
+        String includeStatusKey = null;
+        String includeStatusLabel = null;
+        String excludeStatusKey = null;
+        String excludeStatusLabel = null;
+
+        String locText = q;
+        if (BIZ_STATUS_NEG_ACTIVE.matcher(locText).find()) {
+            excludeStatusKey = "dang hoat dong";
+            excludeStatusLabel = "trạng thái đang hoạt động";
+            locText = BIZ_STATUS_NEG_ACTIVE.matcher(locText).replaceAll(" , ");
+        } else if (BIZ_STATUS_NEG_STOPPED.matcher(locText).find()) {
+            excludeStatusKey = "ngung";
+            excludeStatusLabel = "trạng thái ngừng/tạm ngừng";
+            locText = BIZ_STATUS_NEG_STOPPED.matcher(locText).replaceAll(" , ");
+        }
+        if (BIZ_STATUS_STOPPED.matcher(locText).find()) {
+            includeStatusKey = "ngung";
+            includeStatusLabel = "trạng thái ngừng/tạm ngừng";
+            locText = BIZ_STATUS_STOPPED.matcher(locText).replaceAll(" , ");
+        } else if (BIZ_STATUS_ACTIVE.matcher(locText).find()) {
+            includeStatusKey = "dang hoat dong";
+            includeStatusLabel = "trạng thái đang hoạt động";
+            locText = BIZ_STATUS_ACTIVE.matcher(locText).replaceAll(" , ");
         }
 
-        List<String> addressKeys = new ArrayList<>();
-        List<String> addressLabels = new ArrayList<>();
-        for (var entry : CITY_ALIASES.entrySet()) {
-            for (String alias : entry.getValue()) {
-                if (Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(q).find()) {
-                    if (!addressKeys.contains(entry.getKey())) {
-                        addressKeys.add(entry.getKey());
-                        addressLabels.add(CITY_LABELS.getOrDefault(entry.getKey(), entry.getKey()));
-                    }
-                    break;
-                }
-            }
-        }
-        if (addressKeys.isEmpty()) {
-            Matcher m = LOCATION_AFTER.matcher(q);
-            while (m.find()) {
-                String raw = m.group(1).strip();
-                if (!raw.isBlank() && !Set.of("dau", "day", "tren", "so do", "danh sach").contains(raw)) {
-                    if (!addressKeys.contains(raw)) {
-                        addressKeys.add(raw);
-                        addressLabels.add(raw);
-                    }
-                }
+        List<String> includeAddressKeys = new ArrayList<>();
+        List<String> includeAddressLabels = new ArrayList<>();
+        List<String> excludeAddressKeys = new ArrayList<>();
+        List<String> excludeAddressLabels = new ArrayList<>();
+
+        PolaritySplit split = splitByPolarity(locText, LOCATION_EXCLUDE_TRIGGER, LOCATION_INCLUDE_RESET);
+        for (PolaritySpan span : split.spans()) {
+            if (span.exclude()) {
+                extractLocations(span.text(), true, excludeAddressKeys, excludeAddressLabels);
+            } else {
+                extractLocations(span.text(), false, includeAddressKeys, includeAddressLabels);
             }
         }
 
@@ -274,12 +418,29 @@ public final class ConversationFilterTool {
             String term = um.group(1);
             if (!unsupported.contains(term)) unsupported.add(term);
         }
+        if (split.sawExcludeTrigger() && excludeAddressKeys.isEmpty() && excludeStatusKey == null) {
+            unsupported.add("điều kiện loại trừ chưa rõ");
+        }
+        for (String key : includeAddressKeys) {
+            if (excludeAddressKeys.contains(key)) {
+                unsupported.add("điều kiện vừa chọn vừa loại trừ cùng địa chỉ");
+                break;
+            }
+        }
+        if (includeStatusKey != null && includeStatusKey.equals(excludeStatusKey)) {
+            unsupported.add("điều kiện vừa chọn vừa loại trừ cùng trạng thái");
+        }
 
-        if (!onlyErrors && addressKeys.isEmpty() && statusKey == null && unsupported.isEmpty()) {
+        if (!onlyErrors && includeAddressKeys.isEmpty() && excludeAddressKeys.isEmpty()
+                && includeStatusKey == null && excludeStatusKey == null && unsupported.isEmpty()) {
             return null;
         }
-        return new BusinessFilter(onlyErrors, useRootSet, addressKeys, addressLabels, negateLocation,
-                statusKey, statusLabel, negateStatus, unsupported);
+        return new BusinessFilter(onlyErrors, useRootSet,
+                includeAddressKeys, includeAddressLabels,
+                excludeAddressKeys, excludeAddressLabels,
+                includeStatusKey, includeStatusLabel,
+                excludeStatusKey, excludeStatusLabel,
+                unsupported);
     }
 
     public static boolean matchesAnyLocation(BusinessRow row, List<String> addressKeys) {
@@ -378,21 +539,21 @@ public final class ConversationFilterTool {
             dateLabel = "tháng này (" + from.format(DATE_VN) + " – " + todayVn.format(DATE_VN) + ")";
         }
 
-        List<String> fileTypes = new ArrayList<>();
-        List<String> fileTypeLabels = new ArrayList<>();
-        Set<String> knownExtTokens = new HashSet<>();
-        for (FileTypeRule rule : FILE_TYPE_RULES) {
-            if (rule.pattern().matcher(q).find()) {
-                fileTypes.add(rule.code());
-                fileTypeLabels.add(rule.label());
+        List<String> includeFileTypes = new ArrayList<>();
+        List<String> includeFileTypeLabels = new ArrayList<>();
+        List<String> excludeFileTypes = new ArrayList<>();
+        List<String> excludeFileTypeLabels = new ArrayList<>();
+
+        PolaritySplit split = splitByPolarity(q, FILE_EXCLUDE_TRIGGER, FILE_INCLUDE_RESET);
+        for (PolaritySpan span : split.spans()) {
+            if (span.exclude()) {
+                extractFileTypes(span.text(), excludeFileTypes, excludeFileTypeLabels);
+            } else {
+                extractFileTypes(span.text(), includeFileTypes, includeFileTypeLabels);
             }
         }
-        boolean negateFileTypes = !fileTypes.isEmpty() && FILE_NEGATION.matcher(q).find();
-        if (fileTypes.isEmpty() && FILE_NEGATION.matcher(q).find()) {
-            unsupported.add("điều kiện phủ định chưa rõ loại tệp");
-        }
 
-        knownExtTokens.addAll(Set.of(
+        Set<String> knownExtTokens = Set.of(
                 "pdf", "word", "doc", "docx", "excel", "xls", "xlsx", "csv",
                 "anh", "image", "png", "jpg", "jpeg", "webp", "gif",
                 "zip", "rar", "7z", "nen",
@@ -400,7 +561,7 @@ public final class ConversationFilterTool {
                 "mp3", "wav", "m4a", "audio",
                 "ppt", "pptx", "powerpoint", "slide",
                 "txt", "md", "markdown", "json", "xml"
-        ));
+        );
 
         Matcher extMatcher = UNKNOWN_FILE_EXT_AFTER_WORD.matcher(q);
         while (extMatcher.find()) {
@@ -410,6 +571,31 @@ public final class ConversationFilterTool {
                 if (!unsupported.contains(label)) unsupported.add(label);
             }
         }
+        if (split.sawExcludeTrigger() && excludeFileTypes.isEmpty()) {
+            // Check whether an unknown extension token follows the exclusion trigger
+            boolean foundUnknown = false;
+            for (PolaritySpan span : split.spans()) {
+                if (!span.exclude()) continue;
+                Matcher token = Pattern.compile("^\\.?([a-z][a-z0-9]{1,5})\\b").matcher(span.text());
+                if (token.find()) {
+                    String ext = token.group(1);
+                    if (!knownExtTokens.contains(ext) && !NON_EXTENSION_WORDS.contains(ext)) {
+                        String label = "định dạng ." + ext;
+                        if (!unsupported.contains(label)) unsupported.add(label);
+                        foundUnknown = true;
+                    }
+                }
+            }
+            if (!foundUnknown && !unsupported.contains("điều kiện loại trừ chưa rõ loại tệp")) {
+                unsupported.add("điều kiện loại trừ chưa rõ loại tệp");
+            }
+        }
+        for (String code : includeFileTypes) {
+            if (excludeFileTypes.contains(code)) {
+                unsupported.add("điều kiện vừa chọn vừa loại trừ cùng loại tệp");
+                break;
+            }
+        }
 
         Matcher um = UNSUPPORTED_FILE_CRITERIA.matcher(q);
         while (um.find()) {
@@ -417,16 +603,25 @@ public final class ConversationFilterTool {
             if (!unsupported.contains(term)) unsupported.add(term);
         }
 
-        boolean filtered = from != null || !fileTypes.isEmpty() || invalidDateRaw != null || !unsupported.isEmpty();
-        return new PersonalFileCriteria(filtered, from, to, dateLabel, fileTypes, fileTypeLabels, negateFileTypes, invalidDateRaw, unsupported);
+        boolean filtered = from != null || !includeFileTypes.isEmpty() || !excludeFileTypes.isEmpty()
+                || invalidDateRaw != null || !unsupported.isEmpty();
+        return new PersonalFileCriteria(filtered, from, to, dateLabel,
+                includeFileTypes, includeFileTypeLabels,
+                excludeFileTypes, excludeFileTypeLabels,
+                invalidDateRaw, unsupported);
     }
 
-    public static String fileTypesSqlCondition(List<String> fileTypes) {
-        return fileTypesSqlCondition(fileTypes, false);
+    public static String fileTypesSqlCondition(List<String> includeTypes, List<String> excludeTypes) {
+        String inc = sqlUnion(includeTypes);
+        String exc = sqlUnion(excludeTypes);
+        if (inc == null && exc == null) return "TRUE";
+        if (inc != null && exc == null) return inc;
+        if (inc == null) return "(NOT " + exc + ")";
+        return "(" + inc + " AND (NOT " + exc + "))";
     }
 
-    public static String fileTypesSqlCondition(List<String> fileTypes, boolean negate) {
-        if (fileTypes == null || fileTypes.isEmpty()) return "TRUE";
+    private static String sqlUnion(List<String> fileTypes) {
+        if (fileTypes == null || fileTypes.isEmpty()) return null;
         List<String> parts = new ArrayList<>();
         for (String code : fileTypes) {
             for (FileTypeRule rule : FILE_TYPE_RULES) {
@@ -436,9 +631,16 @@ public final class ConversationFilterTool {
                 }
             }
         }
-        if (parts.isEmpty()) return "TRUE";
-        String union = "(" + String.join(" OR ", parts) + ")";
-        return negate ? "(NOT " + union + ")" : union;
+        if (parts.isEmpty()) return null;
+        return "(" + String.join(" OR ", parts) + ")";
+    }
+
+    public static String fileTypesSqlCondition(List<String> fileTypes) {
+        return fileTypesSqlCondition(fileTypes, false);
+    }
+
+    public static String fileTypesSqlCondition(List<String> fileTypes, boolean negate) {
+        return negate ? fileTypesSqlCondition(List.of(), fileTypes) : fileTypesSqlCondition(fileTypes, List.of());
     }
 
     /** Backwards-compatible single-type helper for existing callers/tests. */

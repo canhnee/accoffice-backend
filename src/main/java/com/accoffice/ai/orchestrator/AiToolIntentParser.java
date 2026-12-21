@@ -16,17 +16,21 @@ import java.util.regex.Pattern;
 /**
  * Structured intent & multi-step plan parser for Wave 3 (D3.1).
  *
- * Separates four concerns explicitly before building any execution plan:
- * 1. Data source & identifier protection (NEVER routes personal MST/CCCD/phone/bank/files to VietQR or old MST snapshots)
- * 2. Export format detection (XLSX supported; DOCX/PDF reported cleanly)
- * 3. Input dataset scope (ROOT vs FILTERED vs AUTO)
- * 4. Filter condition extraction (works before OR after "xuất", accented OR unaccented Vietnamese, never drops conditions)
+ * Design principles (no noun blacklists):
+ * 1. Separate data source classification from dataset scope words ("tất cả", "danh sách gốc", "vừa lọc").
+ * 2. Scope words NEVER prove that a numeric sequence is a business MST.
+ * 3. Check personal-files domain BEFORE personal-tax so refusal messages always match the exact data type.
+ * 4. Allowlist inheritance: only reuse the conversation's previous business MST snapshot when the request
+ *    either explicitly names business MST/companies OR is a bare export/reference to the previous result
+ *    with NO unrecognized dataset phrase left over.
+ * 5. Filter extraction works before OR after "xuất", accented OR unaccented, and never drops conditions.
  */
 public final class AiToolIntentParser {
     private static final Pattern BUSINESS_CODE = Pattern.compile("(?<![\\p{L}\\d-])(?:\\d{10}(?:-\\d{3})?)(?![\\p{L}\\d-])");
+    private static final Pattern BRANCH_CODE = Pattern.compile("(?<![\\p{L}\\d-])\\d{10}-\\d{3}(?![\\p{L}\\d-])");
     private static final Pattern TWELVE_DIGIT_ID = Pattern.compile("(?<![\\p{L}\\d-])\\d{12}(?![\\p{L}\\d-])");
 
-    // Verbs & formats (matched on accent-folded text!)
+    // Verbs & formats (matched on accent-folded text)
     private static final Pattern EXPORT_VERB = Pattern.compile("\\b(xuat|tai|tao file|ket xuat|export|download|luu ra)\\b");
     private static final Pattern EXCEL_WORD = Pattern.compile("\\b(excel|xlsx|bang tinh|trang tinh|file excel|tep excel)\\b");
     private static final Pattern WORD_FORMAT = Pattern.compile("\\b(word|docx|file word|tep word)\\b");
@@ -37,36 +41,38 @@ public final class AiToolIntentParser {
             "\\b(khong xuat|dung xuat|la gi|nhu the nao|o dau|chuc nang|bao nhieu|may file|may tep|so luong|tong so|dem|thong ke|tai len)\\b"
     );
 
-    // Data source classifiers (checked BEFORE any business MST or export fallback!)
+    // Explicit data-source classifiers (NO scope words here!)
+    private static final Pattern PERSONAL_FILES = Pattern.compile(
+            "\\b(file|files|tep|tap tin|kho ca nhan|kho rieng|thu muc|thung rac|tep tam|file tam)\\b"
+    );
     private static final Pattern PERSONAL_TAX = Pattern.compile(
             "\\b(mst ca nhan|ma so thue ca nhan|ma thue ca nhan|ca nhan|tncn|cccd|can cuoc|cmnd)\\b"
     );
     private static final Pattern NON_TAX_IDENTIFIER = Pattern.compile(
             "\\b(dien thoai|sdt|so dien thoai|so tai khoan|stk|tai khoan ngan hang|ma don hang|so hoa don|bien so|so bao hiem|bhyt)\\b"
     );
-    private static final Pattern PERSONAL_FILES = Pattern.compile(
-            "\\b(file ca nhan|cac file|danh sach file|danh sach tep|tep ca nhan|tep cua toi|file cua toi|kho ca nhan|kho rieng|thu muc|thung rac|tep tam|file tam)\\b"
-    );
-    private static final Pattern OTHER_UNSUPPORTED_DOMAIN = Pattern.compile(
-            "\\b(bhxh|bao hiem xa hoi|hoa don da phat hanh|tk01|album|bai viet|huong dan|nhat ky|nguoi dung|tai khoan)\\b"
-    );
     private static final Pattern BUSINESS_DOMAIN = Pattern.compile(
             "\\b(mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cong ty|doanh nghiep|cty|dn)\\b"
     );
     private static final Pattern LOOKUP_VERB = Pattern.compile("\\b(tra|tra cuu|tim|kiem tra|check)\\b");
 
-    // Scope markers
+    // Scope markers (ONLY control input dataset scope, NEVER data-source type!)
     private static final Pattern ROOT_SCOPE = Pattern.compile("\\b(danh sach goc|tap goc|toan bo|tat ca|ban dau|tu dau)\\b");
     private static final Pattern FILTERED_SCOPE = Pattern.compile(
             "\\b(vua loc|da loc|ket qua loc|tap da loc|nhom vua loc|trong so do|so do|cac cong ty do|nhung cong ty do|vua tim)\\b"
     );
 
-    // Filter intent cues: if ANY of these appear and filter parsing returns null, CLARIFY instead of exporting broader data!
+    // Explicit reference to the conversation's previous lookup result (for allowlist inheritance)
+    private static final Pattern EXPLICIT_PRIOR_REFERENCE = Pattern.compile(
+            "\\b(danh sach goc|tap goc|vua loc|da loc|ket qua loc|tap da loc|nhom vua loc|trong so do|so do|vua tra|moi tra|da tra|vua tim|ket qua tren|du lieu tren|danh sach tren|bang tren)\\b"
+    );
+
+    // Filter intent cues: if ANY of these appear and filter parsing returns null, CLARIFY instead of exporting broader data
     private static final Pattern FILTER_INTENT_CUE = Pattern.compile(
             "\\b(loc|chi lay|chi xuat|nhung cong ty|cac cong ty o|cong ty o|cong ty tai|dn o|dn tai|o |tai |khong o|khong tai|khong phai|tru |ngoai tru|loai tru|dang hoat dong|ngung hoat dong|tam ngung|ma loi|bi loi|loi tra cuu|tinh |thanh pho |nganh|linh vuc|von|doanh thu|giam doc|nguoi dai dien|thanh lap|quy mo|lon hon|nho hon)\\b"
     );
 
-    // Accent-folded export command clause patterns (stripped while preserving the filter criteria)
+    // Accent-folded export command clause patterns
     private static final Pattern TRAILING_EXPORT_PHRASE = Pattern.compile(
             "(?:,|;|\\s|\\b(?:roi|sau do|tiep theo|va|de)\\b)*\\b(?:xuat|tai|tao file|ket xuat|export|download|luu ra)\\b(?:\\s+(?:ra|sang|thanh|vao|ve|file|tep|bang tinh|trang tinh|excel|xlsx|word|docx|pdf|cho toi|giup toi|cho minh|giup minh|voi|nhe|a|di|ngay|luon))*\\s*$"
     );
@@ -80,36 +86,47 @@ public final class AiToolIntentParser {
             "\\s*(?:,|;|\\n+|\\b(?:roi|sau do|tiep theo)\\b)\\s*"
     );
 
+    // Tokens allowed inside a bare standalone export of the previous business MST snapshot
+    private static final Pattern ALLOWED_STANDALONE_TOKENS = Pattern.compile(
+            "\\b(?:danh sach goc|tap goc|ket qua loc|tap da loc|nhom vua loc|trong so do|so do|vua loc|da loc|vua tra|moi tra|da tra|vua tim|ket qua tren|du lieu tren|danh sach tren|bang tren|danh sach|tap|ket qua|du lieu|bang|toan bo|tat ca|ban dau|tu dau|ma so doanh nghiep|ma so thue|ma so dn|ma thue|doanh nghiep|cong ty|cty|dn|mst|cac|nhung|cua|tu|lai|nay|tren|do|cho|toi|minh|em|giup|voi|nhe|a|di|ngay|luon|hay|vui long|file|tep|excel|xlsx|bang tinh|trang tinh|ra|sang|thanh|vao|ve|xuat|tai|tao file|ket xuat|export|download|luu ra|roi|sau do|tiep theo|va)\\b"
+    );
+
     public enum DataSource {
         BUSINESS_MST,
+        PERSONAL_FILES,
         PERSONAL_TAX,
         NON_TAX_IDENTIFIER,
-        PERSONAL_FILES,
-        OTHER_UNSUPPORTED_DOMAIN,
         UNSPECIFIED
     }
 
     private AiToolIntentParser() {}
 
+    /**
+     * Classify ONLY from explicit domain/identifier evidence.
+     * Scope words ("tất cả", "toàn bộ", "danh sách gốc", "vừa lọc") NEVER determine DataSource.
+     */
     public static DataSource classifyDataSource(String folded, String rawText) {
+        // Check PERSONAL_FILES before PERSONAL_TAX so "file cá nhân" never reports an MST cá nhân error.
+        if (PERSONAL_FILES.matcher(folded).find() && !onlyFormatWordFile(folded)) {
+            return DataSource.PERSONAL_FILES;
+        }
         if (PERSONAL_TAX.matcher(folded).find() || TWELVE_DIGIT_ID.matcher(rawText).find()) {
             return DataSource.PERSONAL_TAX;
         }
         if (NON_TAX_IDENTIFIER.matcher(folded).find()) {
             return DataSource.NON_TAX_IDENTIFIER;
         }
-        if (PERSONAL_FILES.matcher(folded).find()) {
-            return DataSource.PERSONAL_FILES;
-        }
-        if (OTHER_UNSUPPORTED_DOMAIN.matcher(folded).find() && !BUSINESS_DOMAIN.matcher(folded).find()) {
-            return DataSource.OTHER_UNSUPPORTED_DOMAIN;
-        }
-        if (BUSINESS_DOMAIN.matcher(folded).find()
-                || ROOT_SCOPE.matcher(folded).find()
-                || FILTERED_SCOPE.matcher(folded).find()) {
+        if (BUSINESS_DOMAIN.matcher(folded).find() || BRANCH_CODE.matcher(rawText).find()) {
             return DataSource.BUSINESS_MST;
         }
         return DataSource.UNSPECIFIED;
+    }
+
+    /** True when "file" / "tệp" only modifies the output format (e.g., "file Excel", "tệp Word", "file PDF"). */
+    private static boolean onlyFormatWordFile(String folded) {
+        String withoutFormatFiles = folded.replaceAll("\\b(?:file|tep)\\s+(?:excel|xlsx|word|docx|pdf)\\b", " ");
+        withoutFormatFiles = withoutFormatFiles.replaceAll("\\b(?:tao|xuat|luu)\\s+(?:file|tep)\\b", " ");
+        return !PERSONAL_FILES.matcher(withoutFormatFiles).find();
     }
 
     public static Optional<ToolPlan> parse(String rawText) {
@@ -130,8 +147,17 @@ public final class AiToolIntentParser {
             return Optional.empty();
         }
 
-        // Priority 1: Protect data source & identifiers BEFORE planning any lookup or export!
+        // Priority 1: Explicit unsupported/personal data source protection (accurate message per type!)
         DataSource dataSource = classifyDataSource(q, text);
+        if (dataSource == DataSource.PERSONAL_FILES) {
+            return Optional.of(new ToolPlan(
+                    List.of(ToolStep.unsupportedDataSource(
+                            "Hiện hệ thống **chưa hỗ trợ xuất Excel danh sách tệp cá nhân**. Hệ thống không dùng lại danh sách MST doanh nghiệp cũ để thay thế.",
+                            text
+                    )),
+                    "Từ chối nguồn tệp cá nhân"
+            ));
+        }
         if (dataSource == DataSource.PERSONAL_TAX) {
             return Optional.of(new ToolPlan(
                     List.of(ToolStep.unsupportedDataSource(
@@ -150,24 +176,6 @@ public final class AiToolIntentParser {
                     "Từ chối định danh ngoài MST doanh nghiệp"
             ));
         }
-        if (dataSource == DataSource.PERSONAL_FILES) {
-            return Optional.of(new ToolPlan(
-                    List.of(ToolStep.unsupportedDataSource(
-                            "Hiện hệ thống **chưa hỗ trợ xuất Excel danh sách tệp cá nhân**. Hệ thống không dùng lại danh sách MST doanh nghiệp cũ để thay thế.",
-                            text
-                    )),
-                    "Từ chối nguồn tệp cá nhân"
-            ));
-        }
-        if (dataSource == DataSource.OTHER_UNSUPPORTED_DOMAIN) {
-            return Optional.of(new ToolPlan(
-                    List.of(ToolStep.unsupportedDataSource(
-                            "Nguồn dữ liệu bạn yêu cầu hiện **chưa hỗ trợ xuất Excel trực tiếp từ trợ lý**. Hệ thống không dùng lại danh sách MST doanh nghiệp cũ để thay thế.",
-                            text
-                    )),
-                    "Nguồn chưa hỗ trợ xuất file"
-            ));
-        }
 
         // Format check (Excel supported; Word/PDF reported cleanly)
         String unsupportedFormat = mentionsWord ? "DOCX" : (mentionsPdf ? "PDF" : null);
@@ -178,18 +186,20 @@ public final class AiToolIntentParser {
             ));
         }
 
+        // Scope is parsed INDEPENDENTLY of DataSource
         ExportScope requestedScope = detectScope(q);
         List<String> codes = BUSINESS_CODE.matcher(text).results()
                 .map(MatchResult::group)
                 .distinct()
                 .toList();
 
-        // Case 1: Chained lookup (only allowed when codes are valid business MSTs!)
-        if (!codes.isEmpty() && (dataSource == DataSource.BUSINESS_MST || LOOKUP_VERB.matcher(q).find())) {
+        // Case 1: Message contains 10-digit numeric codes.
+        // Require explicit BUSINESS_MST evidence — scope words like "tất cả số" NEVER qualify!
+        if (!codes.isEmpty()) {
             if (dataSource != DataSource.BUSINESS_MST) {
                 return Optional.of(new ToolPlan(
                         List.of(ToolStep.clarify(
-                                "Chưa rõ dãy số bạn cung cấp là **MST doanh nghiệp** hay loại mã khác. Vui lòng ghi rõ *“Tra MST doanh nghiệp ...”* trước khi xuất Excel.",
+                                "Chưa rõ dãy số bạn cung cấp là **MST doanh nghiệp** hay loại mã khác (ví dụ số điện thoại, MST cá nhân). Vui lòng ghi rõ *“Tra MST doanh nghiệp ...”* trước khi tra cứu và xuất Excel.",
                                 text
                         )),
                         "Làm rõ loại mã"
@@ -211,7 +221,6 @@ public final class AiToolIntentParser {
                 return Optional.of(new ToolPlan(steps, "Tra cứu → Lọc → Xuất Excel"));
             }
 
-            // If user seemed to state a filter condition that couldn't be parsed, do NOT silently drop it!
             String residual = removeCodes(text, codes);
             if (hasResidualFilterCue(residual)) {
                 return Optional.of(new ToolPlan(
@@ -226,16 +235,15 @@ public final class AiToolIntentParser {
             return Optional.of(new ToolPlan(steps, "Tra cứu → Xuất Excel"));
         }
 
-        // Case 2: Filter + export (supports ROOT + filter, FILTERED/follow-up + filter, before OR after "xuất", accented OR unaccented!)
+        // Case 2: Filter + export over existing conversation business MST snapshot.
+        // Only apply when the user references business MST/companies OR prior result (no unknown domain noun!).
         String filterCandidate = extractFilterCandidateForExistingSet(text);
-        if (filterCandidate != null) {
+        if (filterCandidate != null && (dataSource == DataSource.BUSINESS_MST || EXPLICIT_PRIOR_REFERENCE.matcher(q).find())) {
             ConversationFilterTool.BusinessFilter parsed = ConversationFilterTool.parseBusinessFilter(filterCandidate);
             if (parsed != null) {
-                // Scope of INPUT set for filtering (ROOT if explicitly asked for root; FILTERED if asked "trong số đó"/"vừa lọc"; else AUTO)
-                ExportScope inputScope = requestedScope;
                 return Optional.of(new ToolPlan(
                         List.of(
-                                ToolStep.filterBusiness(filterCandidate, inputScope, filterCandidate),
+                                ToolStep.filterBusiness(filterCandidate, requestedScope, filterCandidate),
                                 ToolStep.prepareExport("XLSX", ExportScope.FILTERED, text)
                         ),
                         "Lọc → Xuất Excel"
@@ -243,8 +251,8 @@ public final class AiToolIntentParser {
             }
         }
 
-        // Safety invariant: NEVER silently drop a filter condition and export a wider dataset!
-        if (hasResidualFilterCue(text)) {
+        // Safety invariant: NEVER silently drop a filter condition and export a wider dataset
+        if (hasResidualFilterCue(text) && (dataSource == DataSource.BUSINESS_MST || EXPLICIT_PRIOR_REFERENCE.matcher(q).find())) {
             return Optional.of(new ToolPlan(
                     List.of(ToolStep.clarify(
                             "Mình chưa hiểu rõ điều kiện lọc trong yêu cầu xuất Excel của bạn. Để tránh xuất sai hoặc rộng hơn phạm vi mong muốn, vui lòng nêu rõ tiêu chí (ví dụ: *“ở Hà Nội”*, *“đang hoạt động”*, *“mã lỗi”*) hoặc nói rõ *“xuất danh sách gốc”* / *“xuất các công ty vừa lọc”*.",
@@ -254,7 +262,20 @@ public final class AiToolIntentParser {
             ));
         }
 
-        // Case 3: Pure standalone export ("Xuất Excel", "Xuất danh sách gốc ra Excel", "Xuất các công ty vừa lọc ra Excel")
+        // Case 3: Standalone export allowlist check!
+        // Only inherit the previous conversation's business MST snapshot if NO unrecognized dataset phrase remains.
+        String unrecognizedTarget = extractUnrecognizedExportTarget(q);
+        if (!unrecognizedTarget.isBlank()) {
+            return Optional.of(new ToolPlan(
+                    List.of(ToolStep.unsupportedDataSource(
+                            "Hiện hệ thống chỉ hỗ trợ xuất Excel cho **danh sách doanh nghiệp (MST) đã tra cứu** trong cuộc trò chuyện này. Yêu cầu xuất **“"
+                                    + unrecognizedTarget + "”** chưa được hỗ trợ hoặc chưa rõ nguồn dữ liệu, nên hệ thống không tự ý xuất lại danh sách MST cũ.",
+                            text
+                    )),
+                    "Nguồn dữ liệu chưa hỗ trợ hoặc chưa rõ"
+            ));
+        }
+
         return Optional.of(new ToolPlan(
                 List.of(ToolStep.prepareExport("XLSX", requestedScope, text)),
                 "Xuất Excel"
@@ -267,8 +288,23 @@ public final class AiToolIntentParser {
         return ExportScope.AUTO;
     }
 
+    /**
+     * Returns any unrecognized noun phrase left over after stripping allowed export verbs,
+     * format words, polite fillers, explicit prior-result references, and business MST terms.
+     * Example:
+     * - "xuat excel cho toi" -> "" (allowed!)
+     * - "xuat danh sach goc ra excel" -> "" (allowed!)
+     * - "xuat danh sach hoa don ra excel" -> "hoa don" (blocked!)
+     * - "xuat danh sach nhan vien ra excel" -> "nhan vien" (blocked!)
+     * - "xuat danh sach khach hang ra excel" -> "khach hang" (blocked!)
+     */
+    private static String extractUnrecognizedExportTarget(String folded) {
+        String s = ALLOWED_STANDALONE_TOKENS.matcher(folded).replaceAll(" ");
+        s = s.replaceAll("[,;:.!?()\\[\\]\"']+", " ").replaceAll("\\s+", " ").strip();
+        return s;
+    }
+
     private static String extractFilterCandidateForExistingSet(String rawText) {
-        // Build an accent-folded view for stripping export commands, preserving original Vietnamese text when possible
         String strippedRaw = stripExportClausesPreservingDiacritics(rawText);
         if (strippedRaw == null || strippedRaw.isBlank()) {
             return null;
@@ -276,7 +312,6 @@ public final class AiToolIntentParser {
         if (ConversationFilterTool.parseBusinessFilter(strippedRaw) != null) {
             return strippedRaw;
         }
-        // Fallback: folded text (handles unaccented "Loc cong ty o Ha Noi roi xuat Excel")
         String foldedStripped = stripExportClausesFolded(AiKnowledgeService.fold(rawText));
         if (foldedStripped != null && !foldedStripped.isBlank()
                 && ConversationFilterTool.parseBusinessFilter(foldedStripped) != null) {
@@ -287,11 +322,8 @@ public final class AiToolIntentParser {
 
     private static String stripExportClausesPreservingDiacritics(String rawText) {
         String s = rawText.strip();
-        // Remove trailing export phrase (accented or unaccented) using case-insensitive patterns
         s = s.replaceAll("(?iu)(?:,|;|\\s+|\\b(?:rồi|roi|sau đó|sau do|tiếp theo|tiep theo|và|va|để|de)\\b)*\\b(?:xuất|xuat|tải|tai|tạo file|tao file|kết xuất|ket xuat|export|download|lưu ra|luu ra)\\b(?:\\s+(?:ra|sang|thành|thanh|vào|vao|về|ve|file|tệp|tep|bảng tính|bang tinh|trang tính|trang tinh|excel|xlsx|word|docx|pdf|cho tôi|cho toi|giúp tôi|giup toi|cho mình|cho minh|giúp mình|giup minh|với|voi|nhé|nhe|ạ|a|đi|di|ngay|luôn|luon))*\\s*$", "").strip();
-        // Remove leading export verb for phrases like "Xuất các công ty ở Hà Nội ra Excel" or "Xuất file Excel các công ty ở Hà Nội"
         s = s.replaceAll("(?iu)^\\s*(?:(?:hãy|hay|vui lòng|vui long|giúp tôi|giup toi|giúp mình|giup minh)\\s+)?\\b(?:xuất|xuat|tải|tai|tạo file|tao file|kết xuất|ket xuat|export|download|lưu ra|luu ra)\\b(?:\\s+(?:file|tệp|tep))?(?:\\s+(?:excel|xlsx|bảng tính|bang tinh|trang tính|trang tinh|word|docx|pdf))?\\s*(?:ra|sang|về|ve|cho)?\\s*", "").strip();
-        // Remove trailing format tail like "ra Excel cho tôi"
         s = s.replaceAll("(?iu)\\s*(?:ra|sang|thành|thanh|vào|vao|về|ve)?\\s*(?:file|tệp|tep)?\\s*\\b(?:excel|xlsx|bảng tính|bang tinh|trang tính|trang tinh|word|docx|pdf)\\b(?:\\s+(?:cho tôi|cho toi|giúp tôi|giup toi|cho mình|cho minh|giúp mình|giup minh|với|voi|nhé|nhe|ạ|a|đi|di))*\\s*$", "").strip();
         return s;
     }
@@ -333,7 +365,6 @@ public final class AiToolIntentParser {
     private static boolean hasResidualFilterCue(String rawText) {
         String stripped = stripExportClausesFolded(AiKnowledgeService.fold(rawText));
         if (stripped.isBlank()) return false;
-        // Pure scope phrases ("danh sach goc", "cac cong ty vua loc") are NOT filter conditions
         String withoutScope = ROOT_SCOPE.matcher(stripped).replaceAll(" ");
         withoutScope = FILTERED_SCOPE.matcher(withoutScope).replaceAll(" ");
         withoutScope = withoutScope.replaceAll("\\b(cac|nhung|cong ty|doanh nghiep|cty|dn|mst|ma so thue|tu|cho toi|giup toi|nay|tren)\\b", " ").strip();

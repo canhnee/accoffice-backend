@@ -137,17 +137,25 @@ class AiWave3ExportIntegrationTest {
         snapshotStore.saveSnapshot(u1, conv, "BUSINESS_LOOKUP", "VietQR / bộ nhớ đệm 24 giờ",
                 Map.of("scope", "ROOT"), rootRows, null);
 
-        // 1. Wrong sources MUST be refused and NEVER preview old MST rows
+        // 1. Wrong/unknown sources MUST be refused and NEVER preview old MST rows
         for (String bad : List.of(
                 "Tra MST cá nhân 0123456789 rồi xuất Excel",
                 "Tra số điện thoại 0912345678 rồi xuất Excel",
+                "Tra tất cả số 0912345678 rồi xuất Excel",
                 "Tra CCCD 012345678901 rồi xuất Excel",
-                "Xuất danh sách các file cá nhân ra Excel"
+                "Xuất danh sách các file cá nhân ra Excel",
+                "Xuất danh sách hóa đơn ra Excel",
+                "Xuất danh sách nhân viên ra Excel",
+                "Xuất danh sách khách hàng ra Excel"
         )) {
             var res = orchestrator.executeIfApplicable(u1, conv, null, bad, new AtomicBoolean(), k -> {});
             assertTrue(res.handled());
             assertNull(res.exportPreview(), "Must NOT create preview for: " + bad);
         }
+        // Personal files refusal message must NOT mention MST cá nhân
+        var filesRes = orchestrator.executeIfApplicable(u1, conv, null, "Xuất danh sách các file cá nhân ra Excel", new AtomicBoolean(), k -> {});
+        assertTrue(filesRes.markdown().contains("tệp cá nhân"));
+        assertFalse(filesRes.markdown().contains("MST cá nhân"));
 
         // 2. Filter variants MUST each produce exact 2 Hanoi rows in actual XLSX
         for (String query : List.of(

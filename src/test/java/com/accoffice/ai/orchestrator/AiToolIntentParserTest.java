@@ -72,13 +72,40 @@ class AiToolIntentParserTest {
             "Tra số điện thoại 0912345678 rồi xuất Excel",
             "Tra CCCD 012345678901 rồi xuất Excel",
             "Xuất danh sách các file cá nhân ra Excel",
-            "Xuất danh sách tài khoản người dùng ra Excel"
+            "Xuất danh sách tài khoản người dùng ra Excel",
+            "Xuất danh sách hóa đơn ra Excel",
+            "Xuất danh sách nhân viên ra Excel",
+            "Xuất danh sách khách hàng ra Excel",
+            "Xuất bảng lương tháng 12 ra Excel"
     })
     void blocksUnsupportedOrPersonalSourcesNeverCallingBusinessLookupOrExport(String input) {
         var plan = AiToolIntentParser.parse(input).orElseThrow();
         assertEquals(1, plan.steps().size());
         assertEquals(StepType.UNSUPPORTED_DATA_SOURCE, plan.steps().get(0).type(),
                 "Must NOT route to LOOKUP_BUSINESS or PREPARE_EXPORT for: " + input);
+    }
+
+    @Test
+    void scopeWordsNeverProveNumericCodeIsBusinessMst() {
+        for (String input : new String[]{
+                "Tra 0912345678 rồi xuất Excel",
+                "Tra tất cả số 0912345678 rồi xuất Excel",
+                "Tra toàn bộ 0912345678 rồi xuất Excel"
+        }) {
+            var plan = AiToolIntentParser.parse(input).orElseThrow();
+            assertEquals(1, plan.steps().size());
+            assertEquals(StepType.CLARIFY_REQUEST, plan.steps().get(0).type(),
+                    "Scope words must NOT classify bare number as BUSINESS_MST: " + input);
+        }
+    }
+
+    @Test
+    void personalFilesRefusalMentionsFilesNotPersonalTaxCode() {
+        var plan = AiToolIntentParser.parse("Xuất danh sách các file cá nhân ra Excel").orElseThrow();
+        assertEquals(StepType.UNSUPPORTED_DATA_SOURCE, plan.steps().get(0).type());
+        String msg = plan.steps().get(0).filterText();
+        assertTrue(msg.contains("tệp cá nhân"), "Expected personal files message, got: " + msg);
+        assertFalse(msg.contains("MST cá nhân"), "Must NOT mention MST cá nhân for personal files query: " + msg);
     }
 
     @Test

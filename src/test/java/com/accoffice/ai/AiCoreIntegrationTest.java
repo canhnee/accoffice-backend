@@ -368,4 +368,33 @@ class AiCoreIntegrationTest {
         assertEquals(1, hits.size());
         assertTrue(hits.get(0).excerpt().contains("00993"));
     }
+
+    @Test void wave1CatalogRoleAndGuideIntegration() {
+        var guide = new Article();
+        guide.setTitle("Hướng dẫn Bộ 5 công cụ PDF");
+        guide.setBodyMarkdown("## Gộp PDF\nChọn nhiều tệp và kéo thả thứ tự.");
+        guide.setCreatedBy(adminId);
+        guide = articles.saveAndFlush(guide);
+
+        knowledge.selectArticle(guide.getId(), true, adminId);
+        long sourceId = db.sql("SELECT id FROM ai_knowledge_sources WHERE source_type='ARTICLE' AND source_ref=?")
+                .param(guide.getId()).query(Long.class).single();
+        db.sql("UPDATE ai_knowledge_sources SET status='READY', active_version='v-wave1', chunk_count=1 WHERE id=?")
+                .param(sourceId).update();
+        db.sql("""
+                INSERT INTO ai_document_chunks(knowledge_source_id,source_version,chunk_index,title,heading_path,content,content_folded)
+                VALUES (?,'v-wave1',0,'Hướng dẫn Bộ 5 công cụ PDF','Gộp PDF','Chọn nhiều tệp và kéo thả thứ tự.',
+                        'huong dan bo 5 cong cu pdf gop pdf chon nhieu tep va keo tha thu tu sign 003')
+                """).param(sourceId).update();
+
+        var refsUser = knowledge.searchArticles(userA, "Bộ 5 công cụ PDF SIGN-003", 2);
+        assertFalse(refsUser.isEmpty());
+        String userNav = com.accoffice.ai.chat.AccOfficeCatalog.renderMatches("Gộp file PDF vào đâu?", false, refsUser);
+        assertTrue(userNav.contains("(/signing)"));
+        assertTrue(userNav.contains("[1]"));
+
+        String restricted = com.accoffice.ai.chat.AccOfficeCatalog.renderMatches("Tải tệp lên kho chung ở đâu?", false, java.util.List.of());
+        assertFalse(restricted.contains("/library?tool=upload"));
+        assertTrue(restricted.contains("Quản trị viên"));
+    }
 }

@@ -19,7 +19,11 @@ class ChatRouteTest {
         "Cơ quan BHXH phường An Bình,BHXH", "Tra MST,ASK_TAX", "tra mst 0101234567,BUSINESS",
         "ma so thue 0101234567-123,BUSINESS", "Tra CCCD 012345678901,PERSONAL",
         "MST cá nhân 0123456789,PERSONAL", "MST 0123456789 và 0123456788,BUSINESS",
-        "Không tra cứu mst 0101234567,CHAT"
+        "Không tra cứu mst 0101234567,CHAT",
+        "Gộp file PDF vào đâu,FEATURE_NAVIGATION",
+        "Quản lý người dùng ở mục nào,FEATURE_NAVIGATION",
+        "Chức năng ký số USB Token đã triển khai chưa,FEATURE_NAVIGATION",
+        "Tra cứu TK01-MS ở chỗ nào,FEATURE_NAVIGATION"
     })
     void automatic(String text, ChatRoute.Kind kind) {
         assertEquals(kind, ChatRoute.choose(new AiChatService.Send(null,null,text,true,AiChatService.Mode.AUTO), "").kind());

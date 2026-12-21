@@ -113,6 +113,7 @@ public class AiGatewayClient {
 
     public ToolCall plan(String text, String previous, AiCallBudget budget) {
         var tools = List.of(
+                tool("feature_navigation", "Tìm đường dẫn, vị trí menu, quyền truy cập hoặc kiểm tra chức năng đã triển khai trong AccOffice hay chưa. query là tên hoặc mô tả ngắn chức năng.", true),
                 tool("knowledge", "Tìm quy trình, biểu mẫu, chính sách công ty, hướng dẫn xử lý. query là 2-6 từ khóa chủ đề tiếng Việt, không thêm số liệu.", true),
                 tool("bhxh", "Tìm mã cơ quan BHXH theo địa bàn hoặc mã người dùng cung cấp.", false),
                 tool("vat", "Tính tiền VAT hoặc tách VAT cho một số tiền.", false),

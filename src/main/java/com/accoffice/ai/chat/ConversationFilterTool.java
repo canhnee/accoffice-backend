@@ -226,8 +226,8 @@ public final class ConversationFilterTool {
                     "(LOWER(mime) LIKE '%zip%' OR LOWER(mime) LIKE '%rar%' OR LOWER(name) ~ '\\.(zip|rar|7z)$')", true)
     );
 
-    private static final Pattern LOCATION_AFTER = Pattern.compile(
-            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+([\\p{L}0-9\\s]{2,40}?)(?:\\s+(?:hoac|hay|va|ma|nhung|dang|con|ngung|tam|da|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi|loi tra cuu)|[?.,!]|$)"
+    private static final Pattern LOCATION_CLAUSE = Pattern.compile(
+            "\\b(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+(.+?)(?=\\s+(?:ma|nhung|dang|con|ngung|tam ngung|da dong|da ngung|khong|ko|nhi|nhe|vay|the|nao|la|duoc|chua|hoat dong|bi loi|loi tra cuu|that bai|loi)\\b|[?.!]|$)"
     );
     private static final Pattern EXPLICIT_DATE = Pattern.compile("\\b(\\d{1,2})/(\\d{1,2})(?:/(\\d{4}))?\\b");
     private static final Pattern ROOT_SET_PHRASE = Pattern.compile(
@@ -316,38 +316,114 @@ public final class ConversationFilterTool {
         return new PolaritySplit(spans, sawExclude);
     }
 
-    private static void extractLocations(String text, boolean isExcludeSpan, List<String> keys, List<String> labels) {
-        if (text == null || text.isBlank()) return;
-        boolean matchedCity = false;
+    // Vietnamese words like "trữ" (lưu trữ), "trú" (tạm trú), "trụ" (trụ sở) fold to "tru".
+    // Preserve true exclusion "trừ" (or standalone unaccented "tru") while masking collisions.
+    private static final Pattern NON_EXCLUDE_ACCENTED_TRU = Pattern.compile(
+            "\\btr[úùủũụưứừửữự]\\b", Pattern.UNICODE_CASE
+    );
+    private static final Pattern UNACCENTED_TRU_BEFORE_NOUN = Pattern.compile(
+            "\\b(luu|tam|cu)\\s+tru\\b"
+    );
+    private static final Pattern UNACCENTED_TRU_AFTER_NOUN = Pattern.compile(
+            "\\btru\\s+(so)\\b"
+    );
+    private static final Pattern LEADING_LOCATION_PREFIX = Pattern.compile(
+            "^(?:o|tai|dia chi|thuoc|tinh|thanh pho)\\s+"
+    );
+    private static final Pattern LOCATION_LIST_SEP = Pattern.compile(
+            "\\s*(?:,|\\b(?:hoac|hay|va)\\b)\\s*"
+    );
+
+    private static String prepareForPolaritySplit(String rawText) {
+        if (rawText == null || rawText.isBlank()) return "";
+        String nfcLower = java.text.Normalizer.normalize(rawText, java.text.Normalizer.Form.NFC)
+                .toLowerCase(Locale.ROOT);
+        // Replace every accented tr+u-family word EXCEPT "trừ" with a non-colliding token.
+        Matcher m = NON_EXCLUDE_ACCENTED_TRU.matcher(nfcLower);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String word = m.group(0);
+            if ("trừ".equals(word)) {
+                m.appendReplacement(sb, "trừ");
+            } else {
+                m.appendReplacement(sb, "trux");
+            }
+        }
+        m.appendTail(sb);
+        // Preserve commas across fold() so lists like "Bắc Ninh, Bình Dương hoặc Hà Nội" split accurately.
+        String[] commaParts = sb.toString().split(",", -1);
+        for (int i = 0; i < commaParts.length; i++) {
+            commaParts[i] = AiKnowledgeService.fold(commaParts[i]);
+        }
+        String folded = String.join(" , ", commaParts);
+        folded = UNACCENTED_TRU_BEFORE_NOUN.matcher(folded).replaceAll("$1 trux");
+        folded = UNACCENTED_TRU_AFTER_NOUN.matcher(folded).replaceAll("trux $1");
+        return folded;
+    }
+
+    private static void addUniqueLocation(String key, String label, List<String> keys, List<String> labels) {
+        if (!keys.contains(key)) {
+            keys.add(key);
+            labels.add(label);
+        }
+    }
+
+    private static String matchCityAlias(String part) {
         for (var entry : CITY_ALIASES.entrySet()) {
             for (String alias : entry.getValue()) {
-                if (Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(text).find()) {
-                    if (!keys.contains(entry.getKey())) {
-                        keys.add(entry.getKey());
-                        labels.add(CITY_LABELS.getOrDefault(entry.getKey(), entry.getKey()));
-                    }
-                    matchedCity = true;
-                    break;
+                if (Pattern.compile("^" + Pattern.quote(alias) + "$").matcher(part).find()
+                        || Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(part).find()) {
+                    return entry.getKey();
                 }
             }
         }
-        if (matchedCity) return;
+        return null;
+    }
 
-        Matcher m = LOCATION_AFTER.matcher(text);
-        while (m.find()) {
-            String raw = m.group(1).strip();
-            if (!raw.isBlank() && !LOCATION_STOP_VALUES.contains(raw) && !keys.contains(raw)) {
-                keys.add(raw);
-                labels.add(raw);
-                matchedCity = true;
+    private static void extractLocationsFromClause(String clause, List<String> keys, List<String> labels) {
+        if (clause == null || clause.isBlank()) return;
+        String[] parts = LOCATION_LIST_SEP.split(clause);
+        for (String rawPart : parts) {
+            String part = rawPart.strip();
+            part = LEADING_LOCATION_PREFIX.matcher(part).replaceFirst("").strip();
+            part = part.replaceFirst("[,?.;!]+$", "").strip();
+            if (part.length() < 2 || part.length() > 40 || LOCATION_STOP_VALUES.contains(part)) continue;
+            if (part.equals("trux") || part.equals("luu trux")) continue;
+            String cityKey = matchCityAlias(part);
+            if (cityKey != null) {
+                addUniqueLocation(cityKey, CITY_LABELS.getOrDefault(cityKey, cityKey), keys, labels);
+            } else {
+                addUniqueLocation(part, part, keys, labels);
             }
         }
-        if (!matchedCity && isExcludeSpan) {
-            String candidate = text.replaceAll("[,?.;!]+", " ").strip();
-            candidate = candidate.replaceFirst("\\s+(?:va|hoac|hay|nhung|ma|bi loi|loi tra cuu)\\b.*$", "").strip();
-            if (candidate.length() >= 2 && candidate.length() <= 40 && !LOCATION_STOP_VALUES.contains(candidate) && !keys.contains(candidate)) {
-                keys.add(candidate);
-                labels.add(candidate);
+    }
+
+    private static void extractLocations(String text, boolean isExcludeSpan, List<String> keys, List<String> labels) {
+        if (text == null || text.isBlank()) return;
+        // 1. Parse all structured location clauses (handles multiple locations in ANY order,
+        //    both aliased cities and arbitrary provinces like "Bắc Ninh", "Bình Dương", etc.).
+        Matcher m = LOCATION_CLAUSE.matcher(text);
+        boolean foundClause = false;
+        while (m.find()) {
+            foundClause = true;
+            extractLocationsFromClause(m.group(1), keys, labels);
+        }
+        // 2. For exclude spans like "không ở Hà Nội hoặc Bắc Ninh", the leading trigger
+        //    "khong o" was already consumed by splitByPolarity, so parse the whole span directly.
+        if (!foundClause && isExcludeSpan) {
+            String candidate = text.replaceFirst("(?s)\\s+(?:bi loi|loi tra cuu|that bai|loi|nhung|ma|dang|con|ngung|tam ngung|da dong|da ngung)\\b.*$", "")
+                    .replaceAll("[?.!;]+", " ").strip();
+            extractLocationsFromClause(candidate, keys, labels);
+        }
+        // 3. Fallback: ensure any standalone city alias mentioned in the span is also captured.
+        if (!foundClause && !isExcludeSpan) {
+            for (var entry : CITY_ALIASES.entrySet()) {
+                for (String alias : entry.getValue()) {
+                    if (Pattern.compile("\\b" + Pattern.quote(alias) + "\\b").matcher(text).find()) {
+                        addUniqueLocation(entry.getKey(), CITY_LABELS.getOrDefault(entry.getKey(), entry.getKey()), keys, labels);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -378,7 +454,7 @@ public final class ConversationFilterTool {
         String excludeStatusKey = null;
         String excludeStatusLabel = null;
 
-        String locText = q;
+        String locText = prepareForPolaritySplit(question);
         if (BIZ_STATUS_NEG_ACTIVE.matcher(locText).find()) {
             excludeStatusKey = "dang hoat dong";
             excludeStatusLabel = "trạng thái đang hoạt động";
@@ -544,7 +620,8 @@ public final class ConversationFilterTool {
         List<String> excludeFileTypes = new ArrayList<>();
         List<String> excludeFileTypeLabels = new ArrayList<>();
 
-        PolaritySplit split = splitByPolarity(q, FILE_EXCLUDE_TRIGGER, FILE_INCLUDE_RESET);
+        String polarityText = prepareForPolaritySplit(question);
+        PolaritySplit split = splitByPolarity(polarityText, FILE_EXCLUDE_TRIGGER, FILE_INCLUDE_RESET);
         for (PolaritySpan span : split.spans()) {
             if (span.exclude()) {
                 extractFileTypes(span.text(), excludeFileTypes, excludeFileTypeLabels);
@@ -654,7 +731,7 @@ public final class ConversationFilterTool {
                 .matcher(q).find();
         boolean hasFilter = Pattern.compile("\\b(ha noi|o hn|tai hn|tp hn|ho chi minh|hcm|tphcm|sai gon|da nang|hai phong|can tho|dia chi|tinh|thanh pho|hoat dong|ngung|tam ngung|loi|that bai|loc|nganh nghe|von|giam doc|nguoi dai dien)\\b")
                 .matcher(q).find()
-                || LOCATION_AFTER.matcher(q).find();
+                || LOCATION_CLAUSE.matcher(q).find();
         return refersSet && hasFilter;
     }
 }

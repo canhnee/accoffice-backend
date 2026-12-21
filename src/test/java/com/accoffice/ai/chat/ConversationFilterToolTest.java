@@ -42,6 +42,28 @@ class ConversationFilterToolTest {
         assertEquals(List.of("ho chi minh"), hnNotHcm.excludeAddressKeys());
         assertTrue(hnNotHcm.unsupportedCriteria().isEmpty());
 
+        var hnOrBn = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội hoặc Bắc Ninh?");
+        assertNotNull(hnOrBn);
+        assertEquals(List.of("ha noi", "bac ninh"), hnOrBn.includeAddressKeys());
+
+        var bnOrHn = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Bắc Ninh hoặc Hà Nội?");
+        assertNotNull(bnOrHn);
+        assertEquals(List.of("bac ninh", "ha noi"), bnOrHn.includeAddressKeys());
+
+        var threePlaces = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Bắc Ninh, Bình Dương hoặc Hà Nội?");
+        assertNotNull(threePlaces);
+        assertEquals(List.of("bac ninh", "binh duong", "ha noi"), threePlaces.includeAddressKeys());
+
+        var notHnOrBn = ConversationFilterTool.parseBusinessFilter("Công ty nào không ở Hà Nội hoặc Bắc Ninh?");
+        assertNotNull(notHnOrBn);
+        assertTrue(notHnOrBn.includeAddressKeys().isEmpty());
+        assertEquals(List.of("ha noi", "bac ninh"), notHnOrBn.excludeAddressKeys());
+
+        var hnOrBnNotHcm = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội hoặc Bắc Ninh nhưng không ở TP.HCM?");
+        assertNotNull(hnOrBnNotHcm);
+        assertEquals(List.of("ha noi", "bac ninh"), hnOrBnNotHcm.includeAddressKeys());
+        assertEquals(List.of("ho chi minh"), hnOrBnNotHcm.excludeAddressKeys());
+
         var orNotOne = ConversationFilterTool.parseBusinessFilter("Công ty nào ở Hà Nội hoặc Đà Nẵng nhưng không ở TP.HCM?");
         assertNotNull(orNotOne);
         assertEquals(List.of("ha noi", "da nang"), orNotOne.includeAddressKeys());
@@ -133,6 +155,21 @@ class ConversationFilterToolTest {
         assertEquals(List.of("PDF"), exceptPdf.excludeFileTypes());
         assertTrue(exceptPdf.unsupportedCriteria().isEmpty());
         assertFalse(exceptPdf.unsupportedCriteria().contains("định dạng .tru"));
+
+        // Diacritic collision regression: "lưu trữ" (trữ) must NOT be treated as exclusion "trừ"
+        var archivedPdf = ConversationFilterTool.parsePersonalFileCriteria("Tôi đã lưu trữ bao nhiêu file PDF?", today);
+        assertEquals(List.of("PDF"), archivedPdf.includeFileTypes());
+        assertTrue(archivedPdf.excludeFileTypes().isEmpty());
+        assertTrue(archivedPdf.unsupportedCriteria().isEmpty());
+
+        var archivedExceptPdf = ConversationFilterTool.parsePersonalFileCriteria("Tôi đã lưu trữ bao nhiêu file trừ PDF?", today);
+        assertTrue(archivedExceptPdf.includeFileTypes().isEmpty());
+        assertEquals(List.of("PDF"), archivedExceptPdf.excludeFileTypes());
+        assertTrue(archivedExceptPdf.unsupportedCriteria().isEmpty());
+
+        var unaccentedArchivedPdf = ConversationFilterTool.parsePersonalFileCriteria("Toi da luu tru bao nhieu file PDF?", today);
+        assertEquals(List.of("PDF"), unaccentedArchivedPdf.includeFileTypes());
+        assertTrue(unaccentedArchivedPdf.excludeFileTypes().isEmpty());
 
         var notPdf = ConversationFilterTool.parsePersonalFileCriteria("Bao nhiêu file không phải PDF?", today);
         assertTrue(notPdf.includeFileTypes().isEmpty());

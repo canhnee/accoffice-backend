@@ -486,6 +486,26 @@ class AiCoreIntegrationTest {
         String orNotHcm = (String) filterMethod.invoke(target, userA, conv.id(), "Trong danh sách gốc công ty nào ở Hà Nội hoặc Đà Nẵng nhưng không ở TP.HCM?");
         assertTrue(orNotHcm.contains("**3/4 doanh nghiệp tra thành công**"));
 
+        // Non-aliased location combined with aliased city in BOTH orders
+        var convBn = chat.create(userA);
+        String rowsBn = """
+                [
+                  {"mst":"0100000001","name":"Cty HN 1","address":"Ba Đình, Hà Nội","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0100000002","name":"Cty HN 2","address":"Cầu Giấy, TP Hà Nội","status":"Tạm ngừng","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0300000003","name":"Cty BN 1","address":"TP. Bắc Ninh, Bắc Ninh","status":"Đang hoạt động","source":"VietQR","ok":true,"error":""},
+                  {"mst":"0400000004","name":"Cty DN 1","address":"Hải Châu, Đà Nẵng","status":"","source":"VietQR","ok":true,"error":""}
+                ]
+                """;
+        db.sql("""
+                INSERT INTO ai_conversation_results(id,conversation_id,user_id,result_type,source,filter_json,rows_json,expires_at)
+                VALUES (?,?,?,'BUSINESS_LOOKUP','VietQR','{}'::jsonb,?::jsonb,now() + interval '24 hours')
+                """).param(UUID.randomUUID()).param(convBn.id()).param(userA).param(rowsBn).update();
+        assertTrue(((String) filterMethod.invoke(target, userA, convBn.id(), "Trong danh sách gốc công ty nào ở Bắc Ninh?")).contains("**1/4 doanh nghiệp tra thành công**"));
+        String hnOrBnReply = (String) filterMethod.invoke(target, userA, convBn.id(), "Trong danh sách gốc công ty nào ở Hà Nội hoặc Bắc Ninh?");
+        assertTrue(hnOrBnReply.contains("**3/4 doanh nghiệp tra thành công**"));
+        String bnOrHnReply = (String) filterMethod.invoke(target, userA, convBn.id(), "Trong danh sách gốc công ty nào ở Bắc Ninh hoặc Hà Nội?");
+        assertTrue(bnOrHnReply.contains("**3/4 doanh nghiệp tra thành công**"));
+
         // Unclear exclusion MUST NOT overwrite saved subset
         int beforeBad = db.sql("SELECT count(*) FROM ai_conversation_results WHERE conversation_id=?").param(conv.id()).query(Integer.class).single();
         String badReply = (String) filterMethod.invoke(target, userA, conv.id(), "Công ty nào ở Hà Nội ngoại trừ?");
@@ -552,5 +572,8 @@ class AiCoreIntegrationTest {
         // Today saved files for userA: a1.pdf, a2.pdf, a_doc.docx, clip.mov, clip.mp4, pic.png, pic.jpg (7 total; 5 are NOT PDF)
         assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi tải bao nhiêu file không phải PDF?")).contains("**5 tệp không phải PDF**"));
         assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi có bao nhiêu file trừ PDF?")).contains("**5 tệp không phải PDF**"));
+        // Diacritic collision: "lưu trữ" (trữ) vs "trừ" (exclude) — total PDFs for userA across all dates = 3 (a1, a2, a_old); today = 2; today non-PDF = 5
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi đã lưu trữ bao nhiêu file PDF?")).contains("**2 tệp PDF**"));
+        assertTrue(((String) m.invoke(target, userA, "Hôm nay tôi đã lưu trữ bao nhiêu file trừ PDF?")).contains("**5 tệp không phải PDF**"));
     }
 }

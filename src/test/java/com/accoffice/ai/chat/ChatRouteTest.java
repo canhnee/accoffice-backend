@@ -18,6 +18,8 @@ class ChatRouteTest {
         "Bao nhiêu file PDF và Word?,PERSONAL_FILES",
         "Bao nhiêu file không phải PDF?,PERSONAL_FILES",
         "Hôm nay tôi có bao nhiêu file trừ PDF?,PERSONAL_FILES",
+        "Tôi đã lưu trữ bao nhiêu file PDF?,PERSONAL_FILES",
+        "Tôi đã lưu trữ bao nhiêu file trừ PDF?,PERSONAL_FILES",
         "Hôm nay tôi có bao nhiêu file ảnh không phải PNG?,PERSONAL_FILES",
         "Hôm nay tôi có bao nhiêu file video không phải MP4?,PERSONAL_FILES",
         "Bao nhiêu file từ 01/12 đến 21/12?,PERSONAL_FILES",

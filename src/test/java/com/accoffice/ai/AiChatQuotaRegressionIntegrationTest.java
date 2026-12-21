@@ -1,6 +1,11 @@
 package com.accoffice.ai;
 
 import com.accoffice.ai.chat.AiChatService;
+import com.accoffice.tax.BusinessLookup;
+import com.accoffice.common.exception.BusinessException;
+import com.accoffice.common.exception.ErrorCode;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import static org.mockito.Mockito.*;
 import com.accoffice.ai.usage.AiUsageService;
 import com.accoffice.auth.model.User;
 import com.accoffice.auth.model.UserRole;
@@ -55,6 +60,7 @@ class AiChatQuotaRegressionIntegrationTest {
     @Autowired UserRepository users;
     @Autowired JdbcClient db;
     @Autowired AiChatService chat;
+    @MockitoBean BusinessLookup registry;
     @Autowired AiUsageService usage;
     @Autowired JwtTokenProvider tokens;
     @Autowired ObjectMapper mapper;
@@ -146,6 +152,37 @@ class AiChatQuotaRegressionIntegrationTest {
         assertEquals(0L,usage.usage(userId).chatUsed());
         assertEquals(0L,usage.usage(userId).chatReserved());
         assertEquals(1,GATEWAY_REQUESTS.get());
+    }
+
+    @Test
+    void batchAndFollowupsUseRegistryWithoutChatGateway() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String first = "0109732442", second = "0106235097", third = "0109083734";
+        when(registry.lookup(first,userId)).thenReturn(new BusinessLookup.Result(first,"Alpha","","","","",""));
+        when(registry.lookup(second,userId)).thenThrow(new BusinessException(ErrorCode.NOT_FOUND,"Không tìm thấy"));
+        when(registry.lookup(third,userId)).thenReturn(new BusinessLookup.Result(third,"Gamma","","","","",""));
+        String result = autoChat(session, conversation, "tra cứu mst "+first+"\n"+second+"\n"+third+"\n"+first);
+        assertTrue(result.contains("Alpha") && result.contains(second) && result.contains("Gamma"));
+        assertTrue(autoChat(session,conversation,first).contains("Alpha"));
+        assertTrue(autoChat(session,conversation,third).contains("Gamma"));
+        verify(registry,times(2)).lookup(first,userId);
+        verify(registry).lookup(second,userId);
+        verify(registry,times(2)).lookup(third,userId);
+        verifyNoMoreInteractions(registry);
+        assertEquals(0,GATEWAY_REQUESTS.get());
+        assertEquals(3,usage.usage(userId).chatUsed());
+    }
+
+    private String autoChat(TestSession session, UUID conversation, String text) throws Exception {
+        var input = new AiChatService.Send(conversation,UUID.randomUUID(),text,true,AiChatService.Mode.AUTO);
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/api/ai/chat/stream"))
+                .header("Authorization","Bearer "+session.accessToken()).header("Content-Type","application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(input))).build();
+        var response = HttpClient.newHttpClient().send(request,HttpResponse.BodyHandlers.ofString());
+        assertEquals(200,response.statusCode());
+        assertTrue(response.body().contains("event:done"),response.body());
+        return response.body();
     }
 
     private InputStream openChat(TestSession session) throws Exception {

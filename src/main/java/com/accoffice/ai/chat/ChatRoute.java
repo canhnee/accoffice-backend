@@ -1,11 +1,16 @@
 package com.accoffice.ai.chat;
 
 import com.accoffice.ai.rag.AiKnowledgeService;
+import java.util.List;
+import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 /** Choose only known, read-only lookups. No endpoint or user ID comes from model text. */
-record ChatRoute(Kind kind, String code) {
-    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, VAT, INVOICE_SAMPLES, INVOICE_LOOKUP }
+record ChatRoute(Kind kind, String code, List<String> businessCodes) {
+    ChatRoute(Kind kind, String code) { this(kind, code, List.of()); }
+    static final int MAX_BUSINESS_CODES = 10;
+
+    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_SAMPLES, INVOICE_LOOKUP }
     private static final Pattern CODE = Pattern.compile("(?<![\\p{L}\\d-])(?:\\d{12}|\\d{10}(?:-\\d{3})?)(?![\\p{L}\\d-])");
     private static final Pattern TAX = words("mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cccd|can cuoc");
     private static final Pattern COMPANY = words("doanh nghiep|cong ty|cty|chi nhanh");
@@ -25,28 +30,44 @@ record ChatRoute(Kind kind, String code) {
         return AiKnowledgeService.fold(text).matches("^(the |vay |con |roi |neu van |toi da |bao nhieu|truong hop |sau do |phan tram|nhu vay ).*");
     }
 
+    private static final Pattern OTHER_NUMBER = words("dien thoai|sdt|so tai khoan|stk|ma don hang|so hoa don");
+    private static final Pattern NO_LOOKUP = words("khong tra cuu|dung tra cuu|khong goi api|dung goi api|khong tra mst|dung tra mst|khong tim kiem|dung tim kiem");
+
+    static boolean codesOnly(String text) {
+        return CODE.matcher(text).find() && CODE.matcher(text).replaceAll("").matches("[\\s,;.]*");
+    }
+
     static ChatRoute choose(AiChatService.Send input, String previous) {
         String text = input.content().strip();
         String q = AiKnowledgeService.fold(text.replaceAll("(?iu)\\btrả\\s+lời\\b", ""));
         var mode = input.mode();
         if (mode == AiChatService.Mode.GENERAL) return of(Kind.CHAT);
         if (mode == AiChatService.Mode.INTERNAL) return of(Kind.DOCUMENTS);
-        if (q.matches(".*\\b(khong|dung) (tra cuu|goi api|tim kiem|tra mst)\\b.*")) return of(Kind.CHAT);
-        var match = CODE.matcher(text);
-        boolean hasCode = match.find();
-        if (hasCode && match.group().equals(text)) {
+        if (NO_LOOKUP.matcher(q).find()) return of(Kind.CHAT);
+        List<String> codes = CODE.matcher(text).results().map(MatchResult::group).distinct().toList();
+        boolean bare = codesOnly(text);
+        if (bare) {
             String prev = AiKnowledgeService.fold(previous);
-            if (TAX.matcher(prev).find() && LOOKUP.matcher(prev).find() && !CODE.matcher(previous).find()) q = prev;
+            if (NO_LOOKUP.matcher(prev).find() || OTHER_NUMBER.matcher(prev).find()
+                    || prev.contains("la gi") || !((TAX.matcher(prev).find() || COMPANY.matcher(prev).find())
+                    && (LOOKUP.matcher(prev).find() || CODE.matcher(previous).find()))) {
+                return of(Kind.ASK_IDENTIFIER);
+            }
+            q = prev;
         }
         boolean personal = PERSONAL.matcher(q).find();
         boolean tax = TAX.matcher(q).find();
-        if (hasCode && (tax || (COMPANY.matcher(q).find()
-                && !q.matches(".*\\b(dien thoai|sdt|so tai khoan|hoa don|don hang)\\b.*")))) {
-            String code = match.group();
-            if (match.find()) return of(Kind.ASK_ONE);
-            if (personal && code.contains("-")) return of(Kind.ASK_PERSONAL);
-            if (!personal && code.length() == 12) return of(Kind.ASK_TAX);
-            return new ChatRoute(personal ? Kind.PERSONAL : Kind.BUSINESS, code);
+        if (!codes.isEmpty() && (tax || (COMPANY.matcher(q).find()
+                && !q.matches(".*\\b(hoa don|don hang)\\b.*")))) {
+            if (OTHER_NUMBER.matcher(q).find()) return of(tax ? Kind.ASK_TAX : Kind.CHAT);
+            String code = codes.get(0);
+            if (personal) {
+                if (codes.size() > 1) return of(Kind.ASK_ONE);
+                return code.contains("-") ? of(Kind.ASK_PERSONAL) : new ChatRoute(Kind.PERSONAL, code);
+            }
+            if (codes.stream().anyMatch(c -> c.length() == 12)) return of(Kind.ASK_TAX);
+            if (codes.size() > MAX_BUSINESS_CODES) return of(Kind.TOO_MANY_CODES);
+            return new ChatRoute(Kind.BUSINESS, code, codes);
         }
         if (q.matches(".*\\b(vat|gtgt)\\b.*") && (text.contains("%") || q.matches(".*\\b(tinh|tach)\\b.*"))
                 && q.matches(".*[0-9].*")) return of(Kind.VAT);

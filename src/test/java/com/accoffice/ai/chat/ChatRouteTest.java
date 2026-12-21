@@ -13,7 +13,7 @@ class ChatRouteTest {
         "Quy trình tạm ứng nội bộ,DOCUMENTS", "Theo file PDF này thì sao,DOCUMENTS",
         "Cơ quan BHXH phường An Bình,BHXH", "Tra MST,ASK_TAX", "tra mst 0101234567,BUSINESS",
         "ma so thue 0101234567-123,BUSINESS", "Tra CCCD 012345678901,PERSONAL",
-        "MST cá nhân 0123456789,PERSONAL", "MST 0123456789 và 0123456788,ASK_ONE",
+        "MST cá nhân 0123456789,PERSONAL", "MST 0123456789 và 0123456788,BUSINESS",
         "Không tra cứu mst 0101234567,CHAT"
     })
     void automatic(String text, ChatRoute.Kind kind) {
@@ -23,11 +23,32 @@ class ChatRouteTest {
     @Test void explicitModesAndFollowup() {
         var code = new AiChatService.Send(null,null,"0101234567",true,AiChatService.Mode.AUTO);
         assertEquals(ChatRoute.Kind.BUSINESS, ChatRoute.choose(code,"Tra cứu MST").kind());
-        assertEquals(ChatRoute.Kind.CHAT, ChatRoute.choose(code,"Xin chào").kind());
+        assertEquals(ChatRoute.Kind.ASK_IDENTIFIER, ChatRoute.choose(code,"Xin chào").kind());
         for (var mode : new AiChatService.Mode[]{AiChatService.Mode.INTERNAL,AiChatService.Mode.GENERAL}) {
             var input = new AiChatService.Send(null,null,"Tra MST 0101234567",true,mode);
             assertEquals(mode == AiChatService.Mode.INTERNAL ? ChatRoute.Kind.DOCUMENTS : ChatRoute.Kind.CHAT,
                     ChatRoute.choose(input,"").kind());
         }
+    }
+
+    @Test void businessListAndCodeOnlyFollowup() {
+        String batch = "tra cứu mst 0109732442\n0106235097\n0109083734";
+        var route = auto(batch + ", 0109732442", "");
+        assertEquals(java.util.List.of("0109732442","0106235097","0109083734"), route.businessCodes());
+        assertEquals(java.util.List.of("0109732442"), auto("0109732442",batch).businessCodes());
+        assertEquals(java.util.List.of("0109732442-001","0106235097"),
+                auto("0109732442-001; 0106235097","Tra cứu MST").businessCodes());
+        assertEquals(ChatRoute.Kind.PERSONAL, auto("0109732442","Tra MST cá nhân 0106235097").kind());
+        assertEquals(ChatRoute.Kind.ASK_ONE, auto("tra MST cá nhân 0109732442, 0106235097","").kind());
+        assertEquals(ChatRoute.Kind.ASK_TAX, auto("MST 0109732442, 012345678901","").kind());
+        assertEquals(ChatRoute.Kind.ASK_IDENTIFIER, auto("0109732442","Không tra cứu MST").kind());
+        assertEquals(ChatRoute.Kind.ASK_IDENTIFIER, auto("0109732442","MST là gì?").kind());
+        assertTrue(auto("Tra MST 0109732442, SĐT 0912345678","").businessCodes().isEmpty());
+        assertEquals(ChatRoute.Kind.TOO_MANY_CODES, auto("Tra mst "+java.util.stream.IntStream.range(0,11)
+                .mapToObj(n -> String.valueOf(1000000000+n)).collect(java.util.stream.Collectors.joining(" ")),"").kind());
+    }
+
+    private ChatRoute auto(String text,String previous) {
+        return ChatRoute.choose(new AiChatService.Send(null,null,text,true,AiChatService.Mode.AUTO),previous);
     }
 }

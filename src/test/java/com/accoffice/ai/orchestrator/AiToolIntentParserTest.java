@@ -47,7 +47,10 @@ class AiToolIntentParserTest {
             "Xuất file Excel các công ty ở Hà Nội",
             "Từ danh sách gốc, lọc công ty ở Hà Nội rồi xuất Excel",
             "Loc cong ty o Ha Noi roi xuat Excel",
-            "Trong số đó chỉ lấy công ty đang hoạt động rồi xuất Excel"
+            "Trong số đó chỉ lấy công ty đang hoạt động rồi xuất Excel",
+            "Xuất ở Hà Nội ra Excel",
+            "Lọc đang hoạt động rồi xuất Excel",
+            "Chỉ lấy ở Hà Nội rồi xuất Excel"
     })
     void parsesFilterBeforeOrAfterExportAndWithoutDiacritics(String input) {
         var plan = AiToolIntentParser.parse(input).orElseThrow();
@@ -80,7 +83,9 @@ class AiToolIntentParserTest {
             "Xuất danh sách nhân viên của các công ty ở Hà Nội ra Excel",
             "Xuất danh sách hóa đơn của các công ty ở Hà Nội ra Excel",
             "Xuất danh sách khách hàng của các doanh nghiệp ở Hà Nội ra Excel",
-            "Xuất bảng lương của các công ty đang hoạt động ra Excel"
+            "Xuất bảng lương của các công ty đang hoạt động ra Excel",
+            "Tra MST 0109732442 rồi xuất danh sách hóa đơn ra Excel",
+            "Tra MST 0109732442, xuất danh sách nhân viên ra Excel"
     })
     void blocksUnsupportedOrPersonalSourcesNeverCallingBusinessLookupOrExport(String input) {
         var plan = AiToolIntentParser.parse(input).orElseThrow();

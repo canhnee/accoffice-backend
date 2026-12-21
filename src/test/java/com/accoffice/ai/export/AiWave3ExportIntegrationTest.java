@@ -149,7 +149,9 @@ class AiWave3ExportIntegrationTest {
                 "Xuất danh sách khách hàng ra Excel",
                 "Xuất danh sách nhân viên của các công ty ở Hà Nội ra Excel",
                 "Xuất danh sách hóa đơn của các công ty ở Hà Nội ra Excel",
-                "Xuất danh sách khách hàng của các doanh nghiệp ở Hà Nội ra Excel"
+                "Xuất danh sách khách hàng của các doanh nghiệp ở Hà Nội ra Excel",
+                "Tra MST 0109732442 rồi xuất danh sách hóa đơn ra Excel",
+                "Tra MST 0109732442, xuất danh sách nhân viên ra Excel"
         )) {
             var res = orchestrator.executeIfApplicable(u1, conv, null, bad, new AtomicBoolean(), k -> {});
             assertTrue(res.handled());
@@ -173,9 +175,10 @@ class AiWave3ExportIntegrationTest {
         assertTrue(filesRes.markdown().contains("tệp cá nhân"));
         assertFalse(filesRes.markdown().contains("MST cá nhân"));
 
-        // 2. Filter variants MUST each produce exact 2 Hanoi rows in actual XLSX
+        // 2. Filter variants (with AND without repeating "công ty") MUST each produce exact 2 Hanoi rows in actual XLSX
         for (String query : List.of(
                 "Xuất các công ty ở Hà Nội ra Excel",
+                "Xuất ở Hà Nội ra Excel",
                 "Từ danh sách gốc, lọc công ty ở Hà Nội rồi xuất Excel",
                 "Loc cong ty o Ha Noi roi xuat Excel"
         )) {

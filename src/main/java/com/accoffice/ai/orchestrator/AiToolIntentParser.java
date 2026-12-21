@@ -91,7 +91,7 @@ public final class AiToolIntentParser {
             "\\b(?:loc|chi lay|chi xuat|chi|lay|o|tai(?!\\s+khoan\\b)|dia chi|thuoc|tinh|thanh pho|tp|khong o|khong tai|khong phai|khong thuoc|khong con|khong|tru|ngoai tru|loai tru|loai bo|bo qua|hoac|hay|nhung|ma|con|dang hoat dong|con hoat dong|hoat dong binh thuong|ngung hoat dong|tam ngung|da dong|nghi|giai the|trang thai|bi loi|loi tra cuu|khong tra duoc|khong tim thay|that bai|ma loi|loi|hn|hcm|tphcm|sai gon)\\b"
     );
     private static final Pattern ALLOWED_STANDALONE_TOKENS = Pattern.compile(
-            "\\b(?:danh sach goc|tap goc|ket qua loc|tap da loc|nhom vua loc|trong so do|so do|vua loc|da loc|vua tra|moi tra|da tra|vua tim|ket qua tren|du lieu tren|danh sach tren|bang tren|danh sach|tap|ket qua|du lieu|bang|toan bo|tat ca|ban dau|tu dau|ma so doanh nghiep|ma so thue|ma so dn|ma thue|doanh nghiep|cong ty|cty|dn|mst|cac|nhung|cua|tu|lai|nay|tren|do|cho|toi|minh|em|giup|voi|nhe|a|di|ngay|luon|hay|vui long|file|tep|excel|xlsx|bang tinh|trang tinh|ra|sang|thanh|vao|ve|xuat|tai|tao file|ket xuat|export|download|luu ra|roi|sau do|tiep theo|va)\\b"
+            "\\b(?:danh sach goc|tap goc|ket qua loc|tap da loc|nhom vua loc|trong so do|so do|vua loc|da loc|vua tra|moi tra|da tra|vua tim|ket qua tren|du lieu tren|danh sach tren|bang tren|danh sach|tap|ket qua|du lieu|bang|toan bo|tat ca|ban dau|tu dau|ma so doanh nghiep|ma so thue|ma so dn|ma thue|doanh nghiep|cong ty|cty|dn|mst|cac|nhung|cua|tu|lai|nay|tren|do|cho|toi|minh|em|giup|voi|nhe|a|di|ngay|luon|hay|vui long|file|tep|excel|xlsx|bang tinh|trang tinh|ra|sang|thanh|vao|ve|xuat|tai|tao file|ket xuat|export|download|luu ra|roi|sau do|tiep theo|va|tra cuu|tra|tim|kiem tra|check|so)\\b"
     );
 
     public enum DataSource {
@@ -196,18 +196,41 @@ public final class AiToolIntentParser {
                 .distinct()
                 .toList();
 
-        // Case 1: Message contains 10-digit numeric codes.
-        // Require explicit BUSINESS_MST evidence — scope words like "tất cả số" NEVER qualify!
+        // Unified target-source & filter extraction executed BEFORE ALL branches (with OR without MST codes!).
+        String textWithoutCodes = codes.isEmpty() ? text : removeCodes(text, codes);
+        String foldedWithoutCodes = codes.isEmpty() ? q : AiKnowledgeService.fold(textWithoutCodes);
+        String preCheckFilter = extractFilterCandidateForExistingSet(textWithoutCodes);
+        ConversationFilterTool.BusinessFilter preCheckParsed = preCheckFilter != null
+                ? ConversationFilterTool.parseBusinessFilter(preCheckFilter)
+                : null;
+
+        // First, if the message contains numeric codes without BUSINESS_MST evidence, clarify identifier type.
+        if (!codes.isEmpty() && dataSource != DataSource.BUSINESS_MST) {
+            return Optional.of(new ToolPlan(
+                    List.of(ToolStep.clarify(
+                            "Chưa rõ dãy số bạn cung cấp là **MST doanh nghiệp** hay loại mã khác (ví dụ số điện thoại, MST cá nhân). Vui lòng ghi rõ *“Tra MST doanh nghiệp ...”* trước khi tra cứu và xuất Excel.",
+                            text
+                    )),
+                    "Làm rõ loại mã"
+            ));
+        }
+
+        // Single unified source/target validation gate for EVERY branch (including requests with MST codes!).
+        // Never skips validation just because a business MST appears in the message.
+        String unrecognizedTarget = extractUnrecognizedExportTarget(foldedWithoutCodes, preCheckParsed);
+        if (!unrecognizedTarget.isBlank()) {
+            return Optional.of(new ToolPlan(
+                    List.of(ToolStep.unsupportedDataSource(
+                            "Hiện hệ thống chỉ hỗ trợ xuất Excel cho **danh sách doanh nghiệp (MST) đã tra cứu** trong cuộc trò chuyện này. Yêu cầu xuất **“"
+                                    + unrecognizedTarget + "”** chưa được hỗ trợ hoặc chưa rõ nguồn dữ liệu, nên hệ thống không gọi tra cứu, không tạo bản xem trước và không thay đổi dữ liệu hội thoại.",
+                            text
+                    )),
+                    "Nguồn dữ liệu chưa hỗ trợ hoặc chưa rõ"
+            ));
+        }
+
+        // Case 1: Message contains validated business MST codes (source gate already passed!).
         if (!codes.isEmpty()) {
-            if (dataSource != DataSource.BUSINESS_MST) {
-                return Optional.of(new ToolPlan(
-                        List.of(ToolStep.clarify(
-                                "Chưa rõ dãy số bạn cung cấp là **MST doanh nghiệp** hay loại mã khác (ví dụ số điện thoại, MST cá nhân). Vui lòng ghi rõ *“Tra MST doanh nghiệp ...”* trước khi tra cứu và xuất Excel.",
-                                text
-                        )),
-                        "Làm rõ loại mã"
-                ));
-            }
             if (codes.size() > ChatRoute.MAX_BUSINESS_CODES) {
                 return Optional.of(new ToolPlan(
                         List.of(ToolStep.lookupBusiness(codes, text)),
@@ -217,15 +240,13 @@ public final class AiToolIntentParser {
             List<ToolStep> steps = new ArrayList<>();
             steps.add(ToolStep.lookupBusiness(codes, text));
 
-            String filterCandidate = extractFilterSegment(text, codes);
-            if (filterCandidate != null) {
-                steps.add(ToolStep.filterBusiness(filterCandidate, ExportScope.ROOT, filterCandidate));
+            if (preCheckParsed != null) {
+                steps.add(ToolStep.filterBusiness(preCheckFilter, ExportScope.ROOT, preCheckFilter));
                 steps.add(ToolStep.prepareExport("XLSX", ExportScope.FILTERED, text));
                 return Optional.of(new ToolPlan(steps, "Tra cứu → Lọc → Xuất Excel"));
             }
 
-            String residual = removeCodes(text, codes);
-            if (hasResidualFilterCue(residual)) {
+            if (hasResidualFilterCue(textWithoutCodes)) {
                 return Optional.of(new ToolPlan(
                         List.of(ToolStep.clarify(
                                 "Mình chưa xác định rõ điều kiện lọc trong yêu cầu của bạn. Vui lòng ghi rõ điều kiện lọc (ví dụ: *“lọc công ty ở Hà Nội”*, *“đang hoạt động”*, *“mã lỗi”*) để tránh xuất sai phạm vi.",
@@ -238,30 +259,9 @@ public final class AiToolIntentParser {
             return Optional.of(new ToolPlan(steps, "Tra cứu → Xuất Excel"));
         }
 
-        // Priority 1b: Validate the export TARGET noun phrase BEFORE ANY filter or execution branch!
-        // Prevents queries like "Xuất danh sách nhân viên của các công ty ở Hà Nội ra Excel"
-        // from entering FILTER_BUSINESS, writing BUSINESS_FILTERED, or previewing MST rows.
-        String preCheckFilter = extractFilterCandidateForExistingSet(text);
-        ConversationFilterTool.BusinessFilter preCheckParsed = preCheckFilter != null
-                ? ConversationFilterTool.parseBusinessFilter(preCheckFilter)
-                : null;
-        if (codes.isEmpty()) {
-            String unrecognizedTarget = extractUnrecognizedExportTarget(q, preCheckParsed);
-            if (!unrecognizedTarget.isBlank()) {
-                return Optional.of(new ToolPlan(
-                        List.of(ToolStep.unsupportedDataSource(
-                                "Hiện hệ thống chỉ hỗ trợ xuất Excel cho **danh sách doanh nghiệp (MST) đã tra cứu** trong cuộc trò chuyện này. Yêu cầu xuất **“"
-                                        + unrecognizedTarget + "”** chưa được hỗ trợ hoặc chưa rõ nguồn dữ liệu, nên hệ thống không tạo bản xem trước và không thay đổi dữ liệu hội thoại.",
-                                text
-                        )),
-                        "Nguồn dữ liệu chưa hỗ trợ hoặc chưa rõ"
-                ));
-            }
-        }
-
         // Case 2: Filter + export over existing conversation business MST snapshot.
-        // Only reached after export target validation confirmed no foreign dataset noun is present.
-        if (preCheckParsed != null && (dataSource == DataSource.BUSINESS_MST || EXPLICIT_PRIOR_REFERENCE.matcher(q).find())) {
+        // Source gate already passed, so ANY recognized filter condition MUST execute (never silently export all!).
+        if (preCheckParsed != null) {
             return Optional.of(new ToolPlan(
                     List.of(
                             ToolStep.filterBusiness(preCheckFilter, requestedScope, preCheckFilter),
@@ -271,8 +271,8 @@ public final class AiToolIntentParser {
             ));
         }
 
-        // Safety invariant: NEVER silently drop a filter condition and export a wider dataset
-        if (hasResidualFilterCue(text) && (dataSource == DataSource.BUSINESS_MST || EXPLICIT_PRIOR_REFERENCE.matcher(q).find())) {
+        // Safety invariant: NEVER silently drop a filter cue and export a wider dataset.
+        if (hasResidualFilterCue(text)) {
             return Optional.of(new ToolPlan(
                     List.of(ToolStep.clarify(
                             "Mình chưa hiểu rõ điều kiện lọc trong yêu cầu xuất Excel của bạn. Để tránh xuất sai hoặc rộng hơn phạm vi mong muốn, vui lòng nêu rõ tiêu chí (ví dụ: *“ở Hà Nội”*, *“đang hoạt động”*, *“mã lỗi”*) hoặc nói rõ *“xuất danh sách gốc”* / *“xuất các công ty vừa lọc”*.",
@@ -282,6 +282,7 @@ public final class AiToolIntentParser {
             ));
         }
 
+        // Case 3: Pure standalone export (target allowlist + no filter condition verified above).
         return Optional.of(new ToolPlan(
                 List.of(ToolStep.prepareExport("XLSX", requestedScope, text)),
                 "Xuất Excel"
@@ -357,24 +358,6 @@ public final class AiToolIntentParser {
         s = LEADING_EXPORT_VERB.matcher(s).replaceFirst("").strip();
         s = INLINE_FORMAT_TAIL.matcher(s).replaceFirst("").strip();
         return s;
-    }
-
-    private static String extractFilterSegment(String rawText, List<String> codes) {
-        String withoutCodes = removeCodes(rawText, codes);
-        String candidate = extractFilterCandidateForExistingSet(withoutCodes);
-        if (candidate != null) {
-            return candidate;
-        }
-        String[] parts = SPLIT_CONNECTORS.split(AiKnowledgeService.fold(withoutCodes));
-        for (String part : parts) {
-            String trimmed = part.strip();
-            if (trimmed.isBlank()) continue;
-            if (EXCEL_WORD.matcher(trimmed).find() && EXPORT_VERB.matcher(trimmed).find()) continue;
-            if (ConversationFilterTool.parseBusinessFilter(trimmed) != null) {
-                return trimmed;
-            }
-        }
-        return null;
     }
 
     private static String removeCodes(String rawText, List<String> codes) {

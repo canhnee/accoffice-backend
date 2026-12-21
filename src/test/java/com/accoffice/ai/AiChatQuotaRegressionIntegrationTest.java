@@ -174,6 +174,42 @@ class AiChatQuotaRegressionIntegrationTest {
         assertEquals(3,usage.usage(userId).chatUsed());
     }
 
+    @Test
+    void navigationAndPersonalTotalsAreLocalAndScopedToTheSignedInAccount() throws Exception {
+        createSession();
+        long other = userId;
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String prefix = "test/" + UUID.randomUUID() + "/";
+        try {
+            String nav = autoChat(session, conversation, "tính năng mẫu hóa đơn ở đâu");
+            assertTrue(nav.contains("](/einvoice)"));
+            String question = "tôi đã lưu bao nhiêu file rồi?";
+            assertTrue(autoChat(session, conversation, question).contains("**0 tệp**"));
+            for (String status : new String[]{"READY", "READY", "TEMPORARY", "TRASH", "UPLOADING", "CANCELLED", "PURGING"}) {
+                db.sql("""
+                        INSERT INTO files(section,prefix_path,name,mime,size,minio_key,is_internal,ready,scope,owner_id,status)
+                        VALUES ('personal','',?, 'text/plain',1,?,true,true,'PERSONAL',?,?)
+                        """).params(UUID.randomUUID()+".txt",prefix+UUID.randomUUID(),userId,status).update();
+            }
+            db.sql("""
+                    INSERT INTO files(section,prefix_path,name,mime,size,minio_key,is_internal,ready,scope,owner_id,status)
+                    VALUES ('personal','','other.txt','text/plain',1,?,true,true,'PERSONAL',?,'READY'),
+                           ('phanmem','','shared.txt','text/plain',1,?,false,true,'SHARED',NULL,'READY')
+                    """).params(prefix+"other",other,prefix+"shared").update();
+            String count = autoChat(session, conversation, question);
+            assertTrue(count.contains("**2 tệp**") && count.contains("1 tệp tạm") && count.contains("1 tệp trong thùng rác"),count);
+            assertTrue(count.contains("](/library?tool=personal)"));
+            assertFalse(count.contains(".txt"));
+            assertEquals(4, db.sql("SELECT count(*) FROM ai_messages WHERE conversation_id=? AND local_only")
+                    .param(conversation).query(Integer.class).single());
+            assertEquals(0,GATEWAY_REQUESTS.get());
+        } finally {
+            db.sql("DELETE FROM files WHERE minio_key LIKE ?").param(prefix+"%").update();
+            db.sql("DELETE FROM users WHERE id=?").param(other).update();
+        }
+    }
+
     private String autoChat(TestSession session, UUID conversation, String text) throws Exception {
         var input = new AiChatService.Send(conversation,UUID.randomUUID(),text,true,AiChatService.Mode.AUTO);
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/api/ai/chat/stream"))

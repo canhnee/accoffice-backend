@@ -8,6 +8,11 @@ import static org.junit.jupiter.api.Assertions.*;
 class ChatRouteTest {
     @ParameterizedTest
     @CsvSource({
+        "tính năng mẫu hóa đơn ở đâu,INVOICE_NAVIGATION", "mau hoa don o muc nao,INVOICE_NAVIGATION",
+        "album mẫu hóa đơn ở chỗ nào,INVOICE_NAVIGATION", "tìm mẫu hóa đơn MISA,INVOICE_SAMPLES",
+        "tôi đã lưu bao nhiêu file rồi?,PERSONAL_FILES", "đếm số lượng tệp của tôi,PERSONAL_FILES",
+        "minh da tai len may file,PERSONAL_FILES", "tôi có bao nhiêu file trong kho chung,FILE_SCOPE",
+        "tôi có thể lưu bao nhiêu file,CHAT", "hôm nay tôi đã tải lên bao nhiêu file,CHAT",
         "SĐT công ty 0912345678,CHAT", "BHXH 00993,BHXH", "Máy mới cắm USB ký số mà không thấy thiết bị,DOCUMENTS", "PDF là gì,CHAT", "Xin chào,CHAT", "MST là gì?,CHAT", "MST là gì? Trả lời ngắn,CHAT", "Bên mình có mẫu hóa đơn nào của MISA?,INVOICE_SAMPLES", "Tra hóa đơn số 125,INVOICE_LOOKUP", "Tính VAT 8% cho 1 triệu,VAT", "Cách tính thuế VAT,CHAT", "BHXH là gì,CHAT",
         "Kiểm tra số điện thoại 0912345678,CHAT", "Tra cứu mã đơn 1234567890,CHAT",
         "Quy trình tạm ứng nội bộ,DOCUMENTS", "Theo file PDF này thì sao,DOCUMENTS",

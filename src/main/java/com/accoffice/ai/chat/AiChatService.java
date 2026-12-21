@@ -136,7 +136,7 @@ public class AiChatService {
         ChatRoute route = ChatRoute.choose(input, previous);
         UUID userMessage=UUID.randomUUID(), assistantMessage=UUID.randomUUID();
         boolean localOnly = switch (route.kind()) {
-            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX -> true;
+            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE -> true;
             default -> false;
         };
         db.sql("""
@@ -520,6 +520,22 @@ public class AiChatService {
         return ChatRoute.of(ChatRoute.Kind.CHAT);
     }
 
+    private static final String ALBUM_LINK = "[Mở album mẫu hóa đơn và báo giá](/einvoice)";
+
+    private String personalFileCounts(long userId) {
+        // Count file records across folders, not versions, uploads or shared files.
+        return db.sql("""
+                SELECT count(*) FILTER (WHERE status='READY') AS saved,
+                       count(*) FILTER (WHERE status='TEMPORARY') AS temporary,
+                       count(*) FILTER (WHERE status='TRASH') AS trash
+                FROM files
+                WHERE scope='PERSONAL' AND owner_id=? AND status IN ('READY','TEMPORARY','TRASH')
+                """).param(userId).query((rs, row) ->
+                "Bạn đã lưu **" + rs.getLong("saved") + " tệp** trong [Tệp của tôi](/library?tool=personal)."
+                + "\n\nĐếm riêng: " + rs.getLong("temporary") + " tệp tạm và " + rs.getLong("trash") + " tệp trong thùng rác."
+                ).single();
+    }
+
     private String invoiceSamples(String query, String question) {
         String term = AiKnowledgeService.fold(query);
         if (!AiKnowledgeService.fold(question).contains(term)) term = "";
@@ -530,9 +546,9 @@ public class AiChatService {
                 .max(Comparator.comparingInt(String::length)).orElse("") : term;
         var matches = items.stream().filter(i -> AiKnowledgeService.fold(i.provider()+" "+i.title()+" "+i.groupName()).contains(filter))
                 .limit(5).map(i -> "- " + i.provider() + " · " + i.title() + (i.hasQuotePdf() ? " (có báo giá PDF)" : "")).toList();
-        if (matches.isEmpty()) return "Không tìm thấy mẫu phù hợp trong album hóa đơn.";
+        if (matches.isEmpty()) return "Không tìm thấy mẫu phù hợp trong album hóa đơn. " + ALBUM_LINK;
         return "Album mẫu hóa đơn và báo giá (tối đa 5 kết quả)\n" + String.join("\n", matches)
-                + "\nMở Hóa đơn → Mẫu hóa đơn & báo giá để xem tệp.";
+                + "\n\n" + ALBUM_LINK;
     }
 
     private String directAnswer(ChatRoute route, long userId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
@@ -540,6 +556,10 @@ public class AiChatService {
             case CHAT -> null;
             case VAT -> VatTool.calculate(question);
             case INVOICE_LOOKUP -> "AccOffice chưa kết nối dịch vụ tra hóa đơn đã phát hành hoặc TK01. Mình có thể tìm mẫu hóa đơn và báo giá trong album.";
+            case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
+                    + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;
+            case PERSONAL_FILES -> personalFileCounts(userId);
+            case FILE_SCOPE -> "Mình chỉ có thể đếm tệp trong [Tệp của tôi](/library?tool=personal) của tài khoản đang đăng nhập.";
             case INVOICE_SAMPLES -> invoiceSamples(route.code(), question);
             case DOCUMENTS -> !properties.isRagEnabled() ? "Tra cứu tài liệu nội bộ đang tắt."
                     : refs.isEmpty() ? "Chưa tìm thấy tài liệu nội bộ phù hợp. Bạn có thể cho biết tên tài liệu hoặc từ khóa cụ thể hơn không?" : null;

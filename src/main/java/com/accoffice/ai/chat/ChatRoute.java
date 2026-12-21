@@ -10,12 +10,19 @@ record ChatRoute(Kind kind, String code, List<String> businessCodes) {
     ChatRoute(Kind kind, String code) { this(kind, code, List.of()); }
     static final int MAX_BUSINESS_CODES = 10;
 
-    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_SAMPLES, INVOICE_LOOKUP }
+    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP }
     private static final Pattern CODE = Pattern.compile("(?<![\\p{L}\\d-])(?:\\d{12}|\\d{10}(?:-\\d{3})?)(?![\\p{L}\\d-])");
     private static final Pattern TAX = words("mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cccd|can cuoc");
     private static final Pattern COMPANY = words("doanh nghiep|cong ty|cty|chi nhanh");
     private static final Pattern PERSONAL = words("ca nhan|tncn|cccd|can cuoc");
     private static final Pattern LOOKUP = words("tra|tra cuu|tim|kiem tra|thong tin|check|xem|tim ho");
+    private static final Pattern INVOICE_ALBUM = words("mau hoa don|mau hd|album hoa don|bao gia hoa don");
+    private static final Pattern NAVIGATION = words("o dau|cho nao|muc nao|tab nao|vao dau|mo dau|nam dau|duong dan|dan toi|dan minh|mo giup|cach vao|lam sao de vao");
+    private static final Pattern FILES = words("file|files|tep|tap tin");
+    private static final Pattern COUNT = words("bao nhieu|may file|may tep|may tap tin|so luong|tong so|dem|thong ke");
+    private static final Pattern MY_STORAGE = words("toi|minh|to|em|ca nhan|da luu|da tai len|kho rieng|thung rac|tep tam|file tam");
+    private static final Pattern DIFFERENT_SCOPE = words("kho chung|dung chung|noi bo|nguoi khac|tat ca tai khoan|cong ty|cua ban|cua anh|cua chi|cua user|cua admin|cua ke toan|cua ho");
+    private static final Pattern FILTERED = words("hom nay|hom qua|tuan|thang|nam nay|thu muc|pdf|word|excel|docx|xlsx|toi da bao nhieu|gioi han|moi lan|mot lan|cung luc|co the luu|duoc phep");
     private static final Pattern DOCUMENTS = words("noi bo|tai lieu|quy trinh|quy che|ben minh|cong ty minh|cong ty chung ta|quy dinh cong ty|quy dinh cua cong ty|so tay|bieu mau|mau don|bai huong dan|chinh sach cong ty|cong van|chinh sach noi bo|quyet dinh so|theo file|trong file|trong tep|file pdf|file docx|helix|accoffice");
     private static final Pattern SOFTWARE = words("usb|ky so|token|chu ky so|driver|itaxviewer|etax|bo cai");
     private static final Pattern SUPPORT = words("loi|khong|chua|cai dat|huong dan|khac phuc|xu ly|khong thay");
@@ -74,6 +81,12 @@ record ChatRoute(Kind kind, String code, List<String> businessCodes) {
         if (q.matches(".*\\b(tk01|tra cuu hoa don|tra hoa don|kiem tra hoa don so)\\b.*")
                 && !q.contains("mau") && !q.contains("cach")) return of(Kind.INVOICE_LOOKUP);
         if (mode == null && !input.useKnowledge()) return of(Kind.CHAT);
+        if (INVOICE_ALBUM.matcher(q).find() && NAVIGATION.matcher(q).find())
+            return of(Kind.INVOICE_NAVIGATION);
+        if (FILES.matcher(q).find() && COUNT.matcher(q).find() && MY_STORAGE.matcher(q).find()
+                && !FILTERED.matcher(q).find()) {
+            return of(DIFFERENT_SCOPE.matcher(q).find() ? Kind.FILE_SCOPE : Kind.PERSONAL_FILES);
+        }
         if (INSURANCE.matcher(AiKnowledgeService.fold(previous)).find()
                 && (q.matches("(xa|phuong|thi tran|tinh|thanh pho) .+") || q.matches("[0-9]{3,9}")))
             return new ChatRoute(Kind.BHXH, q.matches("[0-9]+") ? "ma co quan bhxh " + text : previous + " " + text);

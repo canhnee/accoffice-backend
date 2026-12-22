@@ -34,6 +34,10 @@ import java.util.UUID;
 public class AiOcrService {
     public static final String BUSINESS_LICENSE = "BUSINESS_LICENSE";
     public static final String IDENTITY_CARD = "IDENTITY_CARD";
+    public static final String INVOICE = "INVOICE";
+    private static final List<String> INVOICE_FIELDS = List.of(
+            "invoiceNumber", "invoiceSeries", "invoiceDate", "sellerName", "sellerTaxId",
+            "buyerName", "buyerTaxId", "subtotal", "vatAmount", "totalAmount");
     private static final long MAX_PIXELS_PER_PAGE = 20_000_000L;
     private final AiProperties properties;
     private final AiGatewayClient gateway;
@@ -55,8 +59,10 @@ public class AiOcrService {
                              long userId, UUID requestId) throws IOException {
         if (!properties.isOcrEnabled()) throw new BusinessException(ErrorCode.FORBIDDEN, "OCR đang được tắt trong cấu hình hệ thống.");
         if (!consent) throw new BusinessException(ErrorCode.INVALID_INPUT, "Bạn cần xác nhận đồng ý gửi tài liệu đến dịch vụ AI bên ngoài.");
-        if (!BUSINESS_LICENSE.equals(documentType) && !IDENTITY_CARD.equals(documentType))
+        if (!BUSINESS_LICENSE.equals(documentType) && !IDENTITY_CARD.equals(documentType) && !INVOICE.equals(documentType))
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Loại giấy tờ chưa được hỗ trợ.");
+        if (INVOICE.equals(documentType) && (files == null || files.size() != 1))
+            throw new BusinessException(ErrorCode.INVALID_INPUT, "Hóa đơn cần đúng 1 tệp trong một lần phân tích.");
         if (files == null || files.isEmpty() || files.size() > 10)
             throw new BusinessException(ErrorCode.INVALID_INPUT, "Chọn từ 1 đến 10 tệp trong một lần phân tích.");
         long maxBytes = properties.getMaxUploadSizeMb() * 1024L * 1024L;
@@ -119,7 +125,7 @@ public class AiOcrService {
         try {
             // OCR has its own request quota; it never consumes chat-token budget.
             var result = gateway.completeContent(properties.ocrModels(), content, 3000);
-            Map<String, String> fields = parse(result.text());
+            Map<String, String> fields = INVOICE.equals(documentType) ? parseInvoice(result.text()) : parse(result.text());
             usage.finish(userId, requestId, "SUCCEEDED", result.model(), result.promptTokens(), result.completionTokens(), null);
             return new OcrResult(documentType, fields, result.model(), result.promptTokens(), result.completionTokens());
         } catch (RuntimeException ex) {
@@ -133,6 +139,15 @@ public class AiOcrService {
     }
 
     public static Map<String, String> parse(String raw) {
+        return parseFields(raw, List.of("mst", "companyName", "address", "representative", "position",
+                "idNumber", "issueDate", "issuePlace", "phone", "email", "dateOfBirth", "permanentAddress"));
+    }
+
+    public static Map<String, String> parseInvoice(String raw) {
+        return parseFields(raw, INVOICE_FIELDS);
+    }
+
+    private static Map<String, String> parseFields(String raw, List<String> keys) {
         try {
             String text = raw == null ? "" : raw.strip();
             if (text.startsWith("```")) text = text.replaceFirst("^```(?:json)?\\s*", "").replaceFirst("\\s*```$", "").strip();
@@ -142,7 +157,7 @@ public class AiOcrService {
             JsonNode root = new ObjectMapper().readTree(text.substring(start, end + 1));
             if (!root.isObject()) throw new IllegalArgumentException();
             var out = new LinkedHashMap<String, String>();
-            for (String key : List.of("mst", "companyName", "address", "representative", "position", "idNumber", "issueDate", "issuePlace", "phone", "email", "dateOfBirth", "permanentAddress")) {
+            for (String key : keys) {
                 JsonNode node = root.path(key);
                 String value = node.isValueNode() && node.isTextual() ? node.asText() : "";
                 value = Normalizer.normalize(value, Normalizer.Form.NFC).replaceAll("[\\p{Cntrl}&&[^\\n\\t]]", "").strip();
@@ -179,6 +194,10 @@ public class AiOcrService {
         throw new BusinessException(ErrorCode.INVALID_INPUT, "Tệp không thuộc PNG, JPG, WebP hoặc PDF hợp lệ.");
     }
     private static String prompt(String type) {
+        if (INVOICE.equals(type)) {
+            String shape = "{\"invoiceNumber\":\"\",\"invoiceSeries\":\"\",\"invoiceDate\":\"\",\"sellerName\":\"\",\"sellerTaxId\":\"\",\"buyerName\":\"\",\"buyerTaxId\":\"\",\"subtotal\":\"\",\"vatAmount\":\"\",\"totalAmount\":\"\"}";
+            return "Trích xuất thông tin nhìn thấy trên hóa đơn. Chỉ sao chép chính xác nội dung đọc được; không suy luận hoặc tính toán. Giữ nguyên số 0 ở đầu và định dạng số tiền dưới dạng chuỗi. Trường không có hoặc không đọc chắc chắn phải để chuỗi rỗng. Trả JSON theo đúng các khóa và kiểu chuỗi sau, không thêm khóa: " + shape;
+        }
         String shape = "{\"mst\":\"\",\"companyName\":\"\",\"address\":\"\",\"representative\":\"\",\"position\":\"\",\"idNumber\":\"\",\"issueDate\":\"\",\"issuePlace\":\"\",\"phone\":\"\",\"email\":\"\",\"dateOfBirth\":\"\",\"permanentAddress\":\"\"}";
         return "Trích xuất từ " + (BUSINESS_LICENSE.equals(type) ? "giấy chứng nhận đăng ký doanh nghiệp" : "giấy tờ tùy thân") + ". Chỉ sao chép thông tin nhìn thấy rõ; trường không có hoặc không đọc chắc chắn phải để chuỗi rỗng. Không suy luận, không bổ sung dữ liệu từ kiến thức bên ngoài. Trả JSON theo đúng các khóa và kiểu chuỗi sau, không thêm khóa: " + shape;
     }

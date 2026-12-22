@@ -347,6 +347,16 @@ class AiCoreIntegrationTest {
         assertTrue(knowledge.searchArticles(userA, "privatemarker", 5).isEmpty());
         db.sql("UPDATE files SET scope='SHARED',owner_id=NULL WHERE id=?").param(file).update();
         assertEquals(1, knowledge.searchArticles(userA, "privatemarker", 5).size());
+        String longText = "Hướng dẫn chung. ".repeat(75) + "Điền mã số thuế tại ô thứ hai.";
+        db.sql("UPDATE ai_document_chunks SET content=?, content_folded=? WHERE knowledge_source_id=?")
+                .param(longText).param(AiKnowledgeService.fold(longText)).param(source).update();
+        var hits = knowledge.searchArticles(userA, "MST", 5);
+        assertTrue(hits.stream().anyMatch(h -> h.sourceId() == source && h.excerpt().contains("mã số thuế")));
+        db.sql("UPDATE ai_document_chunks SET content='MST 123', content_folded='mst 123' WHERE knowledge_source_id=?")
+                .param(source).update();
+        assertTrue(knowledge.searchArticles(userA, "mã số thuế", 5).stream().anyMatch(h -> h.sourceId() == source));
+        db.sql("UPDATE ai_knowledge_sources SET enabled=false WHERE id=?").param(source).update();
+        assertFalse(knowledge.searchArticles(userA, "mã số thuế", 5).stream().anyMatch(h -> h.sourceId() == source));
     }
     @Test void transitiveMessageInvalidationHidesDerivedAnswers() {
         var conv = chat.create(userA);

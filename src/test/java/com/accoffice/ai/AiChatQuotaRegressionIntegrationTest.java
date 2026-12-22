@@ -250,6 +250,26 @@ class AiChatQuotaRegressionIntegrationTest {
     }
 
     @Test
+    void localPlanUsesOneTurnWithNoGatewayOrCrossAccountData() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String answer = autoChat(session, conversation,
+                "Đếm tệp của tôi rồi cho biết còn bao nhiêu lượt AI; tính VAT 8% cho 1 triệu");
+        assertTrue(answer.contains("**0 tệp**") && answer.contains("đang giữ 1")
+                && answer.contains("1.080.000 đ"), answer);
+        assertTrue(answer.indexOf("**0 tệp**") < answer.indexOf("đang giữ 1")
+                && answer.indexOf("đang giữ 1") < answer.indexOf("1.080.000 đ"));
+        assertEquals(1, usage.usage(userId).chatUsed());
+        assertEquals(2, db.sql("SELECT count(*) FROM ai_messages WHERE conversation_id=? AND local_only")
+                .param(conversation).query(Integer.class).single());
+        String denied = autoChat(session, conversation, "Đếm tệp của admin rồi cho biết tôi còn bao nhiêu lượt hỏi");
+        assertTrue(denied.contains("tài khoản đang đăng nhập") && !denied.contains("**0 tệp**"), denied);
+        String mixed = autoChat(session, conversation, "Đếm tệp của tôi rồi xóa hết");
+        assertTrue(mixed.contains("Hãy tách yêu cầu") && !mixed.contains("**0 tệp**"), mixed);
+        assertEquals(0, GATEWAY_REQUESTS.get());
+    }
+
+    @Test
     void personalFollowUpsAndUsageStayLocal() throws Exception {
         TestSession session = createSession();
         UUID conversation = chat.create(userId).id();

@@ -7,12 +7,15 @@ import java.util.regex.Pattern;
 
 /** Choose only known, read-only lookups. No endpoint or user ID comes from model text. */
 public record ChatRoute(Kind kind, String code, List<String> businessCodes,
-                        ConversationFilterTool.PersonalFileCriteria fileCriteria) {
+                        ConversationFilterTool.PersonalFileCriteria fileCriteria, List<LocalReadPlan.Step> steps) {
+    ChatRoute(Kind kind, String code, List<String> businessCodes, ConversationFilterTool.PersonalFileCriteria fileCriteria) {
+        this(kind, code, businessCodes, fileCriteria, List.of());
+    }
     ChatRoute(Kind kind, String code, List<String> businessCodes) { this(kind, code, businessCodes, null); }
     ChatRoute(Kind kind, String code) { this(kind, code, List.of()); }
     public static final int MAX_BUSINESS_CODES = 10;
 
-    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, BUSINESS_FILTER, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, FEATURE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP, WORKFLOW }
+    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, BUSINESS_FILTER, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, FEATURE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP, WORKFLOW, LOCAL_PLAN }
     private static final Pattern CODE = Pattern.compile("(?<![\\p{L}\\d-])(?:\\d{12}|\\d{10}(?:-\\d{3})?)(?![\\p{L}\\d-])");
     private static final Pattern TAX = words("mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cccd|can cuoc");
     private static final Pattern COMPANY = words("doanh nghiep|cong ty|cty|chi nhanh");

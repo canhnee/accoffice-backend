@@ -214,13 +214,13 @@ public class AiKnowledgeService {
         boolean admin = db.sql("SELECT role='ADMIN' FROM users WHERE id=? AND active")
                 .param(userId).query(Boolean.class).optional().orElseThrow(() ->
                         new BusinessException(ErrorCode.NOT_FOUND, "Tài khoản không khả dụng."));
-        String foldedQuestion = fold(question);
+        String foldedQuestion = RagEvidence.canonical(fold(question));
         // Use only folded alphanumerics for the tsquery, never raw user syntax.
         String focused = foldedQuestion.replaceAll("\\b(quy trinh|noi bo|tai lieu|tra loi|tham chieu|may ngay|bao lau|truoc bao|mot cau|ngan gon|cong ty|thong tin)\\b", " ");
         var terms = java.util.Arrays.stream(focused.split(" "))
                 .filter(t -> t.length() >= 2 && !STOP.contains(t)).distinct().limit(24).toList();
         if (terms.isEmpty()) return List.of();
-        String query = String.join(" | ", terms);
+        String query = String.join(" | ", terms.stream().map(RagEvidence::searchTerm).toList());
         String keywords = String.join(" ", terms);
         List<Candidate> candidates = db.sql("""
                 SELECT c.id, s.id AS source_id, s.source_type, s.source_ref, c.source_version, c.title,
@@ -288,7 +288,7 @@ public class AiKnowledgeService {
         return ranks.entrySet().stream().sorted(Map.Entry.<Long, Double>comparingByValue().reversed()).limit(Math.max(1, Math.min(8, topK)))
                 .map(e -> {
                     Candidate c = byId.get(e.getKey());
-                    return new SearchResult(c.sourceType(), Long.toString(c.sourceRef()), c.title(), c.heading(), excerpt(c.content()), c.version(), c.id(), c.sourceId());
+                    return new SearchResult(c.sourceType(), Long.toString(c.sourceRef()), c.title(), c.heading(), RagEvidence.excerpt(c.content(), terms), c.version(), c.id(), c.sourceId());
                 }).toList();
     }
 
@@ -654,10 +654,11 @@ public class AiKnowledgeService {
     }
 
     private static double lexicalScore(String query, String content, String title) {
-        String foldedTitle = fold(title);
+        String foldedTitle = RagEvidence.canonical(fold(title));
+        content = " " + RagEvidence.canonical(content) + " ";
         double score = 0;
-        if (content.contains(query)) score += 5;
-        if (foldedTitle.contains(query)) score += 3;
+        if (content.contains(" " + query + " ")) score += 5;
+        if ((" " + foldedTitle + " ").contains(" " + query + " ")) score += 3;
         var tokens = new HashSet<>(List.of(query.split("\\s+")));
         tokens.removeIf(t -> t.length() < 2 || STOP.contains(t));
         if (tokens.isEmpty()) return score;
@@ -671,7 +672,6 @@ public class AiKnowledgeService {
     private static void addRanks(Map<Long, Double> ranks, List<Ranked> list) {
         for (int i=0;i<list.size();i++) ranks.merge(list.get(i).candidate().id(), 1.0/(60+i+1), Double::sum);
     }
-    private static String excerpt(String content) { return content.length() <= 700 ? content : content.substring(0, 697) + "..."; }
     public static String fold(String text) {
         return Normalizer.normalize(text == null ? "" : text, Normalizer.Form.NFD).replaceAll("\\p{InCombiningDiacriticalMarks}+", "")
                 .replace('đ','d').replace('Đ','d').toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+", " ").strip();

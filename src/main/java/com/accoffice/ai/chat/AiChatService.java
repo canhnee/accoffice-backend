@@ -116,7 +116,7 @@ public class AiChatService {
 
     private static boolean isLocalOnly(ChatRoute.Kind kind) {
         return switch (kind) {
-            case VAT, PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
+            case LOCAL_PLAN, VAT, PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
             default -> false;
         };
     }
@@ -148,8 +148,9 @@ public class AiChatService {
                     WHERE m.conversation_id=? AND m.role='ASSISTANT' ORDER BY m.seq DESC LIMIT 1
                     """).param(userId).param(input.conversationId()).query(String.class).optional().orElse("");
         }
-        ChatRoute route = ChatRoute.choose(input, previous);
-        if (input.mode() == Mode.AUTO) {
+        var localPlan = LocalReadPlan.parse(input);
+        ChatRoute route = localPlan.isPresent() ? localPlan.get() : ChatRoute.choose(input, previous);
+        if (input.mode() == Mode.AUTO && localPlan.isEmpty()) {
             if (ChatRoute.canContinue(text) && AgentMemory.candidate(route.kind(), text))
                 route = AgentMemory.resolve(db, userId, input.conversationId(), text, route);
             String effective = preferences.exportQuestion(userId, input.content());
@@ -226,7 +227,8 @@ public class AiChatService {
                 db.sql("UPDATE ai_messages SET rag_enabled=?, local_only=(local_only OR ?) WHERE id IN (?,?)")
                         .param(route.usesKnowledge()).param(effectiveLocalOnly).param(userMessageId).param(assistantId).update();
             }
-            safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", route.kind().name())));
+            String progressKind = route.kind() == ChatRoute.Kind.LOCAL_PLAN ? "WORKFLOW" : route.kind().name();
+            safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", progressKind)));
             var refs=new ArrayList<AiKnowledgeService.SearchResult>();
             if (route.usesKnowledge() && properties.isRagEnabled()) {
                 if (route.kind() == ChatRoute.Kind.BHXH) {
@@ -260,7 +262,10 @@ public class AiChatService {
                     return;
                 }
             }
-            String direct = directAnswer(route, userId, input.conversationId(), refs, question, stopped);
+            String direct = route.kind() == ChatRoute.Kind.LOCAL_PLAN
+                    ? runLocalPlan(route.steps(), userId, stopped,
+                            kind -> safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", kind.name()))))
+                    : directAnswer(route, userId, input.conversationId(), refs, question, stopped);
             if (direct != null) {
                 if (route.kind() == ChatRoute.Kind.FEATURE_NAVIGATION && direct.contains("Quản trị viên (Admin)")) {
                     db.sql("UPDATE ai_messages SET local_only=true WHERE id IN (?,?)")
@@ -677,21 +682,48 @@ public class AiChatService {
                 + "\n\n" + ALBUM_LINK;
     }
 
-    private String directAnswer(ChatRoute route, long userId, UUID conversationId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
+    private String runLocalPlan(List<LocalReadPlan.Step> steps, long userId, AtomicBoolean stopped,
+                                java.util.function.Consumer<ChatRoute.Kind> progress) {
+        if (steps.isEmpty()) return "Hãy tách yêu cầu thành từng tin. Mỗi tin có thể kết hợp tối đa ba việc gồm đếm tệp của bạn, xem hạn mức hôm nay và tính VAT.";
+        var results = new ArrayList<String>();
+        for (var step : steps) {
+            if (stopped.get()) throw new java.util.concurrent.CancellationException();
+            String title = switch (step.kind()) {
+                case PERSONAL_FILES, FILE_SCOPE -> "Tệp của tôi";
+                case MY_USAGE, USAGE_SCOPE -> "Hạn mức AI";
+                case VAT -> "VAT";
+                default -> throw new IllegalStateException("Unsupported local step");
+            };
+            progress.accept(step.kind());
+            String result = localRead(ChatRoute.of(step.kind()), userId, step.question());
+            results.add("**" + (results.size() + 1) + ". " + title + "**\n\n" + result);
+        }
+        return String.join("\n\n", results);
+    }
+
+    private String localRead(ChatRoute route, long userId, String question) {
         return switch (route.kind()) {
-            case CHAT -> null;
             case VAT -> VatTool.calculate(question, route.code());
-            case INVOICE_LOOKUP -> "AccOffice chưa kết nối dịch vụ tra hóa đơn đã phát hành hoặc TK01. Mình có thể tìm mẫu hóa đơn và báo giá trong album.";
-            case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
-                    + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;
-            case FEATURE_NAVIGATION -> navigateFeature(route.code().isBlank() ? question : route.code(), userId, refs);
             case MY_USAGE -> describeUsage(usage.usage(userId));
             case USAGE_SCOPE -> "Mình chỉ xem được hạn mức hôm nay của tài khoản đang đăng nhập (giờ Việt Nam).";
             case PERSONAL_FILES -> route.fileCriteria()==null
                     ? personalFileCounts(userId, question) : personalFileCounts(userId, route.fileCriteria());
-            case BUSINESS_FILTER -> filterBusinessResults(userId, conversationId, question);
-            case WORKFLOW -> null;
             case FILE_SCOPE -> "Mình chỉ có thể đếm tệp trong [Tệp của tôi](/library?tool=personal) của tài khoản đang đăng nhập.";
+            default -> throw new IllegalStateException("Unsupported local read");
+        };
+    }
+
+    private String directAnswer(ChatRoute route, long userId, UUID conversationId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
+        return switch (route.kind()) {
+            case CHAT -> null;
+            case VAT, MY_USAGE, USAGE_SCOPE, PERSONAL_FILES, FILE_SCOPE -> localRead(route, userId, question);
+            case INVOICE_LOOKUP -> "AccOffice chưa kết nối dịch vụ tra hóa đơn đã phát hành hoặc TK01. Mình có thể tìm mẫu hóa đơn và báo giá trong album.";
+            case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
+                    + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;
+            case FEATURE_NAVIGATION -> navigateFeature(route.code().isBlank() ? question : route.code(), userId, refs);
+            case BUSINESS_FILTER -> filterBusinessResults(userId, conversationId, question);
+            case LOCAL_PLAN -> throw new IllegalStateException("Local plan requires step execution");
+            case WORKFLOW -> null;
             case INVOICE_SAMPLES -> invoiceSamples(route.code(), question);
             case DOCUMENTS -> !properties.isRagEnabled() ? "Tra cứu tài liệu nội bộ đang tắt."
                     : refs.isEmpty() ? "Chưa tìm thấy tài liệu nội bộ phù hợp. Bạn có thể cho biết tên tài liệu hoặc từ khóa cụ thể hơn không?" : null;

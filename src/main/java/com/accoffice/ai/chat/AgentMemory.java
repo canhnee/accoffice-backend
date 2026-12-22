@@ -15,6 +15,7 @@ final class AgentMemory {
     private record Turn(String model, String question) {}
 
     static boolean candidate(Kind kind, String text) {
+        if ((kind == Kind.CHAT || kind == Kind.VAT) && VatTool.followUp(text)) return true;
         if (kind != Kind.CHAT && kind != Kind.PERSONAL_FILES && kind != Kind.DOCUMENTS) return false;
         String q = AiKnowledgeService.fold(text);
         if (q.length()>140 || q.matches(".*\\b(la gi|huong dan|cach|tra cuu|giai thich|xuat|mo|tao|xoa|dinh nghia|quy trinh|chinh sach)\\b.*"))
@@ -42,6 +43,16 @@ final class AgentMemory {
         if (history.isEmpty()) return initial;
         String model = history.get(0).model();
         String q = AiKnowledgeService.fold(text);
+        if ("local-VAT".equals(model) && VatTool.followUp(text)) {
+            for (int i = 0; i < history.size(); i += 2) {
+                Turn prior = history.get(i);
+                if (!"local-VAT".equals(prior.model())) break;
+                if (!VatTool.followUp(prior.question()))
+                    return new ChatRoute(Kind.VAT, prior.question());
+                if (!VatTool.validFollowUp(prior.question())) break;
+            }
+            return ChatRoute.of(Kind.VAT);
+        }
         if ("local-MY_USAGE".equals(model) && q.matches("(con|the|vay) (ocr|chat|token)( thi sao)?"))
             return ChatRoute.of(Kind.MY_USAGE);
         if (("local-BUSINESS".equals(model) || "local-BUSINESS_FILTER".equals(model))

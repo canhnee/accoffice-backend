@@ -213,6 +213,43 @@ class AiChatQuotaRegressionIntegrationTest {
     }
 
     @Test
+    void vatFollowUpRequiresRecentUninterruptedConversation() throws Exception {
+        TestSession session = createSession();
+        UUID first = chat.create(userId).id();
+        UUID second = chat.create(userId).id();
+        String original = "Tách VAT 10% từ 1.100.000 đ";
+        String next = "Còn VAT 8%?";
+        assertTrue(autoChat(session, first, original).contains("1.000.000 đ"));
+        assertTrue(autoChat(session, second, next).contains("Bạn nhập"));
+        String answer = autoChat(session, first, next);
+        assertTrue(answer.contains("1.018.519 đ") && answer.contains("81.481 đ"), answer);
+        autoChat(session, first, "Tôi còn bao nhiêu lượt hỏi?");
+        assertTrue(autoChat(session, first, next).contains("Bạn nhập"));
+        autoChat(session, first, original);
+        db.sql("UPDATE ai_messages SET created_at=now()-interval '16 minutes' WHERE conversation_id=?")
+                .param(first).update();
+        assertTrue(autoChat(session, first, next).contains("Bạn nhập"));
+        assertEquals(0, GATEWAY_REQUESTS.get());
+    }
+
+    @Test
+    void vatComparisonAndRateChangesStayLocal() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String comparison = autoChat(session, conversation, "So sánh VAT 8% và 10% cho 1 triệu");
+        assertTrue(comparison.contains("1.080.000 đ") && comparison.contains("1.100.000 đ")
+                && comparison.contains("20.000 đ"), comparison);
+        String next = autoChat(session, conversation, "Còn 5%?");
+        assertTrue(next.contains("1.050.000 đ"), next);
+        assertTrue(autoChat(session, conversation, "Thế 0%?").contains("1.000.000 đ"));
+        assertTrue(autoChat(session, conversation, "Còn 6%?").contains("Bạn nhập"));
+        assertTrue(autoChat(session, conversation, "Còn 8%?").contains("Bạn nhập"));
+        assertEquals(10, db.sql("SELECT count(*) FROM ai_messages WHERE conversation_id=? AND local_only")
+                .param(conversation).query(Integer.class).single());
+        assertEquals(0, GATEWAY_REQUESTS.get());
+    }
+
+    @Test
     void personalFollowUpsAndUsageStayLocal() throws Exception {
         TestSession session = createSession();
         UUID conversation = chat.create(userId).id();

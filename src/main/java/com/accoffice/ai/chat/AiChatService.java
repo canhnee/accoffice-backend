@@ -116,7 +116,7 @@ public class AiChatService {
 
     private static boolean isLocalOnly(ChatRoute.Kind kind) {
         return switch (kind) {
-            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
+            case VAT, PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
             default -> false;
         };
     }
@@ -680,7 +680,7 @@ public class AiChatService {
     private String directAnswer(ChatRoute route, long userId, UUID conversationId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
         return switch (route.kind()) {
             case CHAT -> null;
-            case VAT -> VatTool.calculate(question);
+            case VAT -> VatTool.calculate(question, route.code());
             case INVOICE_LOOKUP -> "AccOffice chưa kết nối dịch vụ tra hóa đơn đã phát hành hoặc TK01. Mình có thể tìm mẫu hóa đơn và báo giá trong album.";
             case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
                     + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;

@@ -6,11 +6,13 @@ import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 /** Choose only known, read-only lookups. No endpoint or user ID comes from model text. */
-public record ChatRoute(Kind kind, String code, List<String> businessCodes) {
+public record ChatRoute(Kind kind, String code, List<String> businessCodes,
+                        ConversationFilterTool.PersonalFileCriteria fileCriteria) {
+    ChatRoute(Kind kind, String code, List<String> businessCodes) { this(kind, code, businessCodes, null); }
     ChatRoute(Kind kind, String code) { this(kind, code, List.of()); }
     public static final int MAX_BUSINESS_CODES = 10;
 
-    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, BUSINESS_FILTER, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, FEATURE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP, WORKFLOW }
+    enum Kind { CHAT, DOCUMENTS, BHXH, BUSINESS, BUSINESS_FILTER, PERSONAL, ASK_TAX, ASK_PERSONAL, ASK_ONE, ASK_IDENTIFIER, TOO_MANY_CODES, VAT, INVOICE_NAVIGATION, FEATURE_NAVIGATION, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, INVOICE_SAMPLES, INVOICE_LOOKUP, WORKFLOW }
     private static final Pattern CODE = Pattern.compile("(?<![\\p{L}\\d-])(?:\\d{12}|\\d{10}(?:-\\d{3})?)(?![\\p{L}\\d-])");
     private static final Pattern TAX = words("mst|ma so thue|ma thue|ma so doanh nghiep|ma so dn|cccd|can cuoc");
     private static final Pattern COMPANY = words("doanh nghiep|cong ty|cty|chi nhanh");
@@ -19,9 +21,9 @@ public record ChatRoute(Kind kind, String code, List<String> businessCodes) {
     private static final Pattern INVOICE_ALBUM = words("mau hoa don|mau hd|album hoa don|bao gia hoa don");
     private static final Pattern NAVIGATION = words("o dau|cho nao|muc nao|tab nao|vao dau|mo dau|nam dau|duong dan|dan toi|dan minh|mo giup|cach vao|lam sao de vao|bam vao dau|bam o dau|tim o dau");
     private static final Pattern FEATURE_STATUS_ASK = words("da co chuc nang|co chuc nang|chua trien khai|da trien khai|da ho tro|co ho tro|ho tro tinh nang|co tinh nang");
-    private static final Pattern FILES = words("file|files|tep|tap tin");
-    private static final Pattern COUNT = words("bao nhieu|may file|may tep|may tap tin|so luong|tong so|dem|thong ke");
-    private static final Pattern MY_STORAGE = words("toi|minh|to|em|ca nhan|da luu|da tai len|kho rieng|thung rac|tep tam|file tam");
+    private static final Pattern FILES = words("file|files|tep|tap tin|tai lieu");
+    private static final Pattern COUNT = words("bao nhieu|may file|may tep|may tap tin|may tai lieu|so luong|tong so|dem|thong ke");
+    private static final Pattern MY_STORAGE = words("toi|minh|to|em|ca nhan|da luu|da tai len|kho rieng|tai khoan nay|thung rac|tep tam|file tam");
     private static final Pattern DIFFERENT_SCOPE = words("kho chung|dung chung|noi bo|nguoi khac|tat ca tai khoan|cong ty|cua ban|cua anh|cua chi|cua user|cua admin|cua ke toan|cua ho");
     private static final Pattern CAPACITY_ASK = words("toi da bao nhieu|gioi han|moi lan|mot lan|cung luc|co the luu|duoc phep");
     private static final Pattern DOCUMENTS = words("noi bo|tai lieu|quy trinh|quy che|ben minh|cong ty minh|cong ty chung ta|quy dinh cong ty|quy dinh cua cong ty|so tay|bieu mau|mau don|bai huong dan|chinh sach cong ty|cong van|chinh sach noi bo|quyet dinh so|theo file|trong file|trong tep|file pdf|file docx|helix|accoffice");
@@ -43,6 +45,24 @@ public record ChatRoute(Kind kind, String code, List<String> businessCodes) {
 
     static boolean codesOnly(String text) {
         return CODE.matcher(text).find() && CODE.matcher(text).replaceAll("").matches("[\\s,;.]*");
+    }
+
+    private static final Pattern USAGE = words("han muc|quota|luot hoi|luot chat|luot ocr|luot ai|token|hoi them|con may luot|con bao nhieu luot");
+    private static final Pattern OTHER_ACCOUNT = words("nguoi khac|tai khoan khac|tat ca tai khoan|toan bo|cua ban|cua anh|cua chi|cua user|cua admin|cua ho|cua ke toan");
+    private static final Pattern HISTORY_PERIOD = words("hom qua|thang|tuan|nam nay|nam ngoai|quy nay|tu ngay");
+
+    static ChatRoute usageScope(String text) {
+        String q = AiKnowledgeService.fold(text);
+        return of(OTHER_ACCOUNT.matcher(q).find() || HISTORY_PERIOD.matcher(q).find()
+                || ConversationFilterTool.hasExplicitDate(text) ? Kind.USAGE_SCOPE : Kind.MY_USAGE);
+    }
+
+    static ChatRoute personalScope(String q) {
+        return of(DIFFERENT_SCOPE.matcher(q).find() || OTHER_ACCOUNT.matcher(q).find() ? Kind.FILE_SCOPE : Kind.PERSONAL_FILES);
+    }
+
+    static boolean canContinue(String text) {
+        return !NO_LOOKUP.matcher(AiKnowledgeService.fold(text)).find();
     }
 
     static ChatRoute choose(AiChatService.Send input, String previous) {
@@ -95,13 +115,21 @@ public record ChatRoute(Kind kind, String code, List<String> businessCodes) {
                 && AccOfficeCatalog.hasLikelyMatch(text)) {
             return new ChatRoute(Kind.FEATURE_NAVIGATION, text);
         }
+        if (mode == AiChatService.Mode.AUTO && USAGE.matcher(q).find()
+                && q.matches(".*\\b(luot|token|chat|ocr|ai|hoi them)\\b.*")
+                && q.matches(".*\\b(toi|minh|em|con|da dung|da su dung|bao nhieu|may luot|hom nay|kiem tra)\\b.*")
+                && !q.matches(".*\\b(la gi|cach|huong dan|thiet lap|cau hinh|thay doi|tang|giam)\\b.*"))
+            return usageScope(text);
+        if (mode == AiChatService.Mode.AUTO && q.matches(".*\\b(kho cua toi|kho ca nhan|kho rieng cua minh)\\b.*")
+                && q.matches(".*\\b(co gi|co nhung gi|chua gi|chua nhung gi|bao nhieu)\\b.*"))
+            return personalScope(q);
         if (FILES.matcher(q).find() && COUNT.matcher(q).find()
                 && !CAPACITY_ASK.matcher(q).find()
                 && (MY_STORAGE.matcher(q).find()
                     || DIFFERENT_SCOPE.matcher(q).find()
                     || !ConversationFilterTool.parsePersonalFileCriteria(text, java.time.LocalDate.now(ConversationFilterTool.VN_ZONE)).fileTypes().isEmpty()
                     || ConversationFilterTool.hasExplicitDate(text))) {
-            return of(DIFFERENT_SCOPE.matcher(q).find() ? Kind.FILE_SCOPE : Kind.PERSONAL_FILES);
+            return personalScope(q);
         }
         if (ConversationFilterTool.isBusinessFollowUpQuestion(text)) {
             return new ChatRoute(Kind.BUSINESS_FILTER, text);

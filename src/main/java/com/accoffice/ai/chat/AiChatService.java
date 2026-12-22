@@ -116,7 +116,7 @@ public class AiChatService {
 
     private static boolean isLocalOnly(ChatRoute.Kind kind) {
         return switch (kind) {
-            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
+            case PERSONAL, ASK_PERSONAL, ASK_IDENTIFIER, ASK_ONE, ASK_TAX, PERSONAL_FILES, FILE_SCOPE, MY_USAGE, USAGE_SCOPE, BUSINESS_FILTER, WORKFLOW -> true;
             default -> false;
         };
     }
@@ -150,6 +150,8 @@ public class AiChatService {
         }
         ChatRoute route = ChatRoute.choose(input, previous);
         if (input.mode() == Mode.AUTO) {
+            if (ChatRoute.canContinue(text) && AgentMemory.candidate(route.kind(), text))
+                route = AgentMemory.resolve(db, userId, input.conversationId(), text, route);
             String effective = preferences.exportQuestion(userId, input.content());
             if (!effective.equals(input.content()) && orchestrator.canHandle(effective))
                 route = new ChatRoute(ChatRoute.Kind.WORKFLOW, effective);
@@ -199,7 +201,7 @@ public class AiChatService {
             String question = input.content();
             if (input.mode() == Mode.AUTO && initial.kind() == ChatRoute.Kind.CHAT) {
                 String q = AiKnowledgeService.fold(question);
-                boolean noTools = q.matches(".*\\b(khong|dung) (tra cuu|goi api|tim kiem|tra mst)\\b.*");
+                boolean noTools = !ChatRoute.canContinue(question);
                 boolean simple = q.matches("(xin chao|hello|chao|cam on|hi|.*\\bla gi)( tra loi.*)?")
                         || q.matches(".*\\b(cccd|can cuoc|mst|ma so thue)\\b.*") || q.matches(".*\\d{9,}.*");
                 if (!noTools && !simple && !stopped.get()) {
@@ -207,21 +209,11 @@ public class AiChatService {
                     boolean continuation = !prior.isBlank() && ChatRoute.followUp(question);
                     route = fallbackRoute(q, question, prior, continuation);
                     try {
-                        var call = gateway.plan(question, prior, callBudget);
+                        var call = gateway.plan(question, continuation ? prior : "", callBudget);
                         promptTokens += call.promptTokens();
                         completionTokens += call.completionTokens();
-                        route = switch (call.name()) {
-                            case "feature_navigation" -> new ChatRoute(ChatRoute.Kind.FEATURE_NAVIGATION,
-                                    call.query().isBlank() ? question : call.query());
-                            case "business_filter" -> new ChatRoute(ChatRoute.Kind.BUSINESS_FILTER, question);
-                            case "knowledge" -> new ChatRoute(ChatRoute.Kind.DOCUMENTS,
-                                    (continuation ? prior + " " : "") + (call.query().isBlank() ? question : call.query()));
-                            case "bhxh" -> ChatRoute.of(ChatRoute.Kind.BHXH);
-                            case "vat" -> ChatRoute.of(ChatRoute.Kind.VAT);
-                            case "invoice_samples" -> new ChatRoute(ChatRoute.Kind.INVOICE_SAMPLES, call.query());
-                            case "invoice_lookup" -> ChatRoute.of(ChatRoute.Kind.INVOICE_LOOKUP);
-                            default -> route;
-                        };
+                        var tool = AgentTool.find(call.name());
+                        if (tool != null) route = tool.route(question, call.query(), continuation ? prior + " " : "", route);
                     } catch (com.accoffice.ai.gateway.AiGatewayException unavailable) {
                         // Providers without tools still support the local routes.
                     }
@@ -237,9 +229,13 @@ public class AiChatService {
             safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", route.kind().name())));
             var refs=new ArrayList<AiKnowledgeService.SearchResult>();
             if (route.usesKnowledge() && properties.isRagEnabled()) {
-                if (route.kind() == ChatRoute.Kind.BHXH) refs.addAll(knowledge.searchBhxh(route.code().isEmpty() ? input.content() : route.code(), 5));
-                else refs.addAll(knowledge.searchArticles(userId, route.code().isBlank() ? question : route.code(), 5));
-                refs.removeIf(ref -> !knowledge.isCurrent(ref));
+                if (route.kind() == ChatRoute.Kind.BHXH) {
+                    refs.addAll(knowledge.searchBhxh(route.code().isEmpty() ? input.content() : route.code(), 5));
+                    refs.removeIf(ref -> !knowledge.isCurrent(ref));
+                } else {
+                    refs.addAll(AgentTool.searchDocuments(knowledge, userId, route.code(), question,
+                            input.mode() == Mode.AUTO, stopped));
+                }
             }
             if (route.kind() == ChatRoute.Kind.WORKFLOW) {
                 var orchResult = orchestrator.executeIfApplicable(
@@ -579,9 +575,26 @@ public class AiChatService {
 
     private static final String ALBUM_LINK = "[Mở album mẫu hóa đơn và báo giá](/einvoice)";
 
+    private static String describeUsage(AiUsageService.Usage u) {
+        return "Hạn mức của bạn ngày " + u.day() + " (giờ Việt Nam)"
+                + "\n\n- Chat: " + usageLine(u.chatUsed(), u.chatReserved(), u.chatLimit())
+                + "\n- OCR: " + usageLine(u.ocrUsed(), u.ocrReserved(), u.ocrLimit())
+                + "\n- Token chat: " + usageLine(u.chatTokensUsed(), u.chatTokensReserved(), u.chatTokensLimit())
+                + "\n\nLượt hỏi này đang được giữ chỗ. Hạn mức đặt lại lúc 00:00 ngày mai."
+                + (u.tokenReconciliationPending() ? " Số token đang được đối soát." : "");
+    }
+
+    private static String usageLine(long used, long reserved, Long limit) {
+        return "đã dùng " + used + (reserved > 0 ? ", đang giữ " + reserved : "")
+                + (limit == null ? ", không giới hạn" : ", còn **" + Math.max(0, limit-used-reserved) + "** trên " + limit);
+    }
+
     private String personalFileCounts(long userId, String question) {
         var todayVn = java.time.LocalDate.now(ConversationFilterTool.VN_ZONE);
-        var criteria = ConversationFilterTool.parsePersonalFileCriteria(question, todayVn);
+        return personalFileCounts(userId, ConversationFilterTool.parsePersonalFileCriteria(question, todayVn));
+    }
+
+    private String personalFileCounts(long userId, ConversationFilterTool.PersonalFileCriteria criteria) {
         if (criteria.invalidDateRaw() != null) {
             return "Ngày hoặc khoảng ngày **" + criteria.invalidDateRaw() + "** không hợp lệ. Vui lòng nhập đúng ngày theo định dạng `dd/MM/yyyy` (ví dụ `21/12/2026` hoặc `từ 01/12/2026 đến 21/12/2026`).";
         }
@@ -672,7 +685,10 @@ public class AiChatService {
             case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
                     + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;
             case FEATURE_NAVIGATION -> navigateFeature(route.code().isBlank() ? question : route.code(), userId, refs);
-            case PERSONAL_FILES -> personalFileCounts(userId, question);
+            case MY_USAGE -> describeUsage(usage.usage(userId));
+            case USAGE_SCOPE -> "Mình chỉ xem được hạn mức hôm nay của tài khoản đang đăng nhập (giờ Việt Nam).";
+            case PERSONAL_FILES -> route.fileCriteria()==null
+                    ? personalFileCounts(userId, question) : personalFileCounts(userId, route.fileCriteria());
             case BUSINESS_FILTER -> filterBusinessResults(userId, conversationId, question);
             case WORKFLOW -> null;
             case FILE_SCOPE -> "Mình chỉ có thể đếm tệp trong [Tệp của tôi](/library?tool=personal) của tài khoản đang đăng nhập.";

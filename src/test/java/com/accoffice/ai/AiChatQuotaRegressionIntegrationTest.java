@@ -55,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class AiChatQuotaRegressionIntegrationTest {
     private static final AtomicInteger GATEWAY_REQUESTS=new AtomicInteger();
     private static volatile StreamScenario scenario;
+    private static volatile String plannerPayload;
     private static final HttpServer gatewayServer=startMockGateway();
 
     @Autowired UserRepository users;
@@ -87,6 +88,7 @@ class AiChatQuotaRegressionIntegrationTest {
         if(userId!=0)db.sql("DELETE FROM users WHERE id=?").param(userId).update();
         userId=0;
         scenario=null;
+        plannerPayload=null;
     }
 
     @Test
@@ -210,6 +212,71 @@ class AiChatQuotaRegressionIntegrationTest {
         }
     }
 
+    @Test
+    void personalFollowUpsAndUsageStayLocal() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String count = autoChat(session, conversation, "Tôi lưu được mấy tài liệu rồi?");
+        assertTrue(count.contains("**0 tệp**"), count);
+        String pdf = autoChat(session, conversation, "Còn PDF thì sao?");
+        assertTrue(pdf.contains("PDF") && pdf.contains("PERSONAL_FILES"), pdf);
+        String yesterday = autoChat(session, conversation, "Hôm qua thì sao?");
+        assertTrue(yesterday.contains("PDF") && yesterday.contains("PERSONAL_FILES"), yesterday);
+        String word = autoChat(session, conversation, "Thế Word?");
+        assertTrue(word.contains("Word") && !word.contains("PDF") && word.contains("khoảng"), word);
+        String quota = autoChat(session,conversation,"Tôi còn bao nhiêu lượt hỏi?");
+        assertTrue(quota.contains("đã dùng 4") && quota.contains("đang giữ 1"),quota);
+        assertTrue(autoChat(session,conversation,"Còn OCR?").contains("MY_USAGE"));
+        assertEquals(12,db.sql("SELECT count(*) FROM ai_messages WHERE conversation_id=? AND local_only")
+                .param(conversation).query(Integer.class).single());
+        assertEquals(0,GATEWAY_REQUESTS.get());
+        assertEquals(6,usage.usage(userId).chatUsed());
+        autoChat(session,conversation,"Hôm nay tôi có bao nhiêu tệp PDF?");
+        var next = autoChat(session,conversation,"Hôm nay tình hình lưu trữ ra sao?");
+        assertEquals(1,GATEWAY_REQUESTS.get());
+        assertFalse(next.contains("PDF"),next);
+    }
+
+    @Test
+    void plannerCanChoosePersonalToolWithoutReceivingPrivateHistory() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        autoChat(session,conversation,"Hôm nay tôi còn bao nhiêu lượt chat?");
+        String result = autoChat(session,conversation,"Cho mình biết tình hình lưu trữ nhé");
+        assertTrue(result.contains("PERSONAL_FILES") && result.contains("**0 tệp**"),result);
+        assertEquals(1,GATEWAY_REQUESTS.get());
+        assertTrue(plannerPayload.contains("personal_files") && plannerPayload.contains("my_usage"));
+        assertFalse(plannerPayload.contains("Hạn mức của bạn") || plannerPayload.contains("bao nhiêu lượt chat"));
+        assertEquals(4,db.sql("SELECT count(*) FROM ai_messages WHERE conversation_id=? AND local_only")
+                .param(conversation).query(Integer.class).single());
+    }
+
+    @Test
+    void shortBusinessQuestionFiltersOnlyTheLatestLookup() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String one = "0109732442", two = "0106235097";
+        when(registry.lookup(one,userId)).thenReturn(new BusinessLookup.Result(one,"Alpha","Hà Nội","","","",""));
+        when(registry.lookup(two,userId)).thenReturn(new BusinessLookup.Result(two,"Beta","Đà Nẵng","","","",""));
+        autoChat(session, conversation, "tra cứu mst "+one+" "+two);
+        String result = autoChat(session, conversation, "Có bao nhiêu công ty ở Hà Nội?");
+        assertTrue(result.contains("BUSINESS_FILTER") && result.contains("Alpha") && !result.contains("Beta"),result);
+        assertEquals(0,GATEWAY_REQUESTS.get());
+    }
+
+    @Test
+    void personalFiltersCannotCrossConversationsOrAnUnrelatedTurn() throws Exception {
+        TestSession session = createSession();
+        UUID first = chat.create(userId).id(), second = chat.create(userId).id();
+        autoChat(session,first,"Hôm nay tôi có bao nhiêu file PDF?");
+        String fresh = autoChat(session, second, "Còn bao nhiêu file Word của tôi?");
+        assertFalse(fresh.contains("khoảng") || fresh.contains("PDF"),fresh);
+        autoChat(session,first,"Tôi còn bao nhiêu lượt hỏi?");
+        String reset = autoChat(session, first, "Còn bao nhiêu file Word của tôi?");
+        assertFalse(reset.contains("khoảng") || reset.contains("PDF"),reset);
+        assertEquals(0,GATEWAY_REQUESTS.get());
+    }
+
     private String autoChat(TestSession session, UUID conversation, String text) throws Exception {
         var input = new AiChatService.Send(conversation,UUID.randomUUID(),text,true,AiChatService.Mode.AUTO);
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+port+"/api/ai/chat/stream"))
@@ -271,6 +338,19 @@ class AiChatQuotaRegressionIntegrationTest {
             HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
             server.createContext("/v1/chat/completions",exchange->{
                 GATEWAY_REQUESTS.incrementAndGet();
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                if (body.contains("tình hình lưu trữ") && body.contains("\"tools\"")) {
+                    plannerPayload=body;
+                    byte[] payload = """
+                            {"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"personal_files","arguments":"{}"}}]}}],
+                             "usage":{"prompt_tokens":17,"completion_tokens":5}}
+                            """.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type","application/json");
+                    exchange.sendResponseHeaders(200,payload.length);
+                    exchange.getResponseBody().write(payload);
+                    exchange.close();
+                    return;
+                }
                 StreamScenario active=scenario;
                 if(active==null) {
                     byte[] error="{\"error\":{\"message\":\"No active test scenario\"}}".getBytes(StandardCharsets.UTF_8);

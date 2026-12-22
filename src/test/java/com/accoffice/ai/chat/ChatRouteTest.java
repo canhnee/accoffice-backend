@@ -8,6 +8,14 @@ import static org.junit.jupiter.api.Assertions.*;
 class ChatRouteTest {
     @ParameterizedTest
     @CsvSource({
+        "Tôi lưu được mấy tài liệu rồi?,PERSONAL_FILES",
+        "Kho của tôi đang chứa những gì?,PERSONAL_FILES",
+        "Đếm hộ tôi số tệp đã tải lên,PERSONAL_FILES",
+        "Có bao nhiêu file trong tài khoản này nhỉ?,PERSONAL_FILES",
+        "Hôm nay tôi còn mấy lượt chat?,MY_USAGE",
+        "Tôi còn bao nhiêu token?,MY_USAGE",
+        "Tôi đã dùng bao nhiêu lượt OCR tháng này?,USAGE_SCOPE",
+        "Hôm nay còn bao nhiêu lượt chat của admin?,USAGE_SCOPE",
         "tính năng mẫu hóa đơn ở đâu,INVOICE_NAVIGATION", "mau hoa don o muc nao,INVOICE_NAVIGATION",
         "album mẫu hóa đơn ở chỗ nào,INVOICE_NAVIGATION", "tìm mẫu hóa đơn MISA,INVOICE_SAMPLES",
         "tôi đã lưu bao nhiêu file rồi?,PERSONAL_FILES", "đếm số lượng tệp của tôi,PERSONAL_FILES",

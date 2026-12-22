@@ -42,7 +42,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT,properties={
         "spring.datasource.url=${TEST_DB_URL}",
-        "spring.flyway.target=${TEST_FLYWAY_TARGET:22}",
+        "spring.flyway.target=${TEST_FLYWAY_TARGET:26}",
         "server.address=127.0.0.1",
         "BOOTSTRAP_ADMIN_PASSWORD=",
         "app.jwt.secret=accoffice-local-ai-quota-regression-test-signing-key",
@@ -295,6 +295,22 @@ class AiChatQuotaRegressionIntegrationTest {
     }
 
     @Test
+    void compoundPlannerSeesNoHistoryOrAmountsAndUsesOneTurn() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String answer = autoChat(session, conversation, "Tình hình lưu trữ nhé rồi tính VAT 8% cho 1 triệu");
+        assertTrue(answer.contains("**0 tệp**") && answer.contains("1.080.000 đ"),answer);
+        assertEquals(1,GATEWAY_REQUESTS.get());
+        assertEquals(1,usage.usage(userId).chatUsed());
+        assertTrue(plannerPayload.contains("plan_reads") && !plannerPayload.contains("triệu") && !plannerPayload.contains("8%"));
+        assertEquals(2,db.sql("SELECT count(*) FROM ai_messages WHERE conversation_id=? AND local_only")
+                .param(conversation).query(Integer.class).single());
+        assertTrue(autoChat(session,conversation,"Tình hình lưu trữ nhé rồi xem tôi còn bao nhiêu lượt AI")
+                .contains("Hãy tách yêu cầu"));
+        assertEquals(2,GATEWAY_REQUESTS.get());
+    }
+
+    @Test
     void plannerCanChoosePersonalToolWithoutReceivingPrivateHistory() throws Exception {
         TestSession session = createSession();
         UUID conversation = chat.create(userId).id();
@@ -318,6 +334,73 @@ class AiChatQuotaRegressionIntegrationTest {
         autoChat(session, conversation, "tra cứu mst "+one+" "+two);
         String result = autoChat(session, conversation, "Có bao nhiêu công ty ở Hà Nội?");
         assertTrue(result.contains("BUSINESS_FILTER") && result.contains("Alpha") && !result.contains("Beta"),result);
+        assertEquals(0,GATEWAY_REQUESTS.get());
+    }
+
+    @Test
+    void colloquialBusinessFollowUpsRefineCountAndRestoreTheRootSnapshot() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String hanoiActive = "0109732442", hanoiStopped = "0106235097", daNangActive = "0109083734";
+        when(registry.lookup(hanoiActive,userId)).thenReturn(
+                new BusinessLookup.Result(hanoiActive,"Alpha","Hà Nội","Đang hoạt động","","",""));
+        when(registry.lookup(hanoiStopped,userId)).thenReturn(
+                new BusinessLookup.Result(hanoiStopped,"Beta","Hà Nội","Ngừng hoạt động","","",""));
+        when(registry.lookup(daNangActive,userId)).thenReturn(
+                new BusinessLookup.Result(daNangActive,"Gamma","Đà Nẵng","Đang hoạt động","","",""));
+
+        autoChat(session,conversation,"tra cứu mst doanh nghiệp "+hanoiActive+" "+hanoiStopped+" "+daNangActive);
+        String hanoi = autoChat(session,conversation,"Những thằng nào ở Hà Nội?");
+        assertTrue(hanoi.contains("Alpha") && hanoi.contains("Beta") && !hanoi.contains("Gamma"),hanoi);
+
+        String excludeStopped = autoChat(session,conversation,"Bỏ mấy thằng ngừng hoạt động đi");
+        assertTrue(excludeStopped.contains("Alpha") && !excludeStopped.contains("Beta"),excludeStopped);
+        String countFiltered = autoChat(session,conversation,"Còn bao nhiêu công ty?");
+        assertTrue(countFiltered.contains("**1 doanh nghiệp tra thành công**"),countFiltered);
+        assertTrue(countFiltered.contains("tập kết quả đã lọc"),countFiltered);
+
+        String restored = autoChat(session,conversation,"quay về danh sách gốc");
+        assertTrue(restored.contains("Alpha") && restored.contains("Beta") && restored.contains("Gamma"),restored);
+        String countRoot = autoChat(session,conversation,"Còn bao nhiêu công ty?");
+        assertTrue(countRoot.contains("**3 doanh nghiệp tra thành công**"),countRoot);
+        assertTrue(countRoot.contains("danh sách gốc"),countRoot);
+        String scoped = autoChat(session,conversation,"Còn bao nhiêu công ty ở Hà Nội?");
+        assertTrue(scoped.contains("Alpha") && scoped.contains("Beta") && !scoped.contains("Gamma"),scoped);
+        String active = autoChat(session,conversation,"Bỏ những công ty ngừng hoạt động");
+        assertTrue(active.contains("Alpha") && !active.contains("Beta") && !active.contains("Gamma"),active);
+        verify(registry).lookup(hanoiActive,userId);
+        verify(registry).lookup(hanoiStopped,userId);
+        verify(registry).lookup(daNangActive,userId);
+        verifyNoMoreInteractions(registry);
+        assertEquals(0,GATEWAY_REQUESTS.get());
+    }
+
+    @Test
+    void implicitBusinessFollowUpsRequireAnImmediateSameConversationToolAndFreshSnapshot() throws Exception {
+        TestSession session = createSession();
+        UUID conversation = chat.create(userId).id();
+        String one = "0109732442";
+        when(registry.lookup(one,userId)).thenReturn(new BusinessLookup.Result(one,"Alpha","Hà Nội","","","",""));
+        autoChat(session,conversation,"tra cứu mst doanh nghiệp "+one);
+
+        db.sql("UPDATE ai_conversation_results SET expires_at=now()-interval '1 minute' WHERE conversation_id=? AND user_id=?")
+                .param(conversation).param(userId).update();
+        String expired = autoChat(session,conversation,"Những thằng nào ở Hà Nội?");
+        assertTrue(expired.contains("hết hạn"),expired);
+
+        autoChat(session,conversation,"Tôi còn bao nhiêu lượt hỏi?");
+        String afterTopicChange = autoChat(session,conversation,"Những thằng nào ở Hà Nội?");
+        assertTrue(afterTopicChange.contains("vừa tra ở lượt ngay trước đó"),afterTopicChange);
+        assertFalse(afterTopicChange.contains("Alpha"),afterTopicChange);
+        String afterRejectedReference = autoChat(session,conversation,"Còn bao nhiêu công ty?");
+        assertTrue(afterRejectedReference.contains("vừa tra ở lượt ngay trước đó"),afterRejectedReference);
+        assertFalse(afterRejectedReference.contains("Alpha"),afterRejectedReference);
+
+        UUID otherConversation = chat.create(userId).id();
+        String crossConversation = autoChat(session,otherConversation,"Còn bao nhiêu công ty?");
+        assertTrue(crossConversation.contains("vừa tra ở lượt ngay trước đó"),crossConversation);
+        verify(registry).lookup(one,userId);
+        verifyNoMoreInteractions(registry);
         assertEquals(0,GATEWAY_REQUESTS.get());
     }
 
@@ -396,6 +479,18 @@ class AiChatQuotaRegressionIntegrationTest {
             server.createContext("/v1/chat/completions",exchange->{
                 GATEWAY_REQUESTS.incrementAndGet();
                 String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                if (body.contains("\"plan_reads\"")) {
+                    plannerPayload=body;
+                    byte[] payload = """
+                            {"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"plan_reads","arguments":"{\\"steps\\":[\\"personal_files\\",\\"vat\\"]}"}}]}}],
+                             "usage":{"prompt_tokens":17,"completion_tokens":5}}
+                            """.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type","application/json");
+                    exchange.sendResponseHeaders(200,payload.length);
+                    exchange.getResponseBody().write(payload);
+                    exchange.close();
+                    return;
+                }
                 if (body.contains("tình hình lưu trữ") && body.contains("\"tools\"")) {
                     plannerPayload=body;
                     byte[] payload = """

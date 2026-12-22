@@ -30,6 +30,8 @@ public final class ConversationFilterTool {
     public record BusinessFilter(
             boolean onlyErrors,
             boolean useRootSet,
+            boolean countOnly,
+            boolean listRoot,
             List<String> includeAddressKeys,
             List<String> includeAddressLabels,
             List<String> excludeAddressKeys,
@@ -65,7 +67,7 @@ public final class ConversationFilterTool {
         }
 
         public boolean hasAnySupportedCondition() {
-            return onlyErrors || hasLocationFilter() || hasStatusFilter();
+            return onlyErrors || countOnly || listRoot || hasLocationFilter() || hasStatusFilter();
         }
 
         public String describe() {
@@ -233,6 +235,16 @@ public final class ConversationFilterTool {
     private static final Pattern ROOT_SET_PHRASE = Pattern.compile(
             "\\b(danh sach goc|toan bo danh sach|tat ca danh sach|tu dau|ban dau)\\b"
     );
+    private static final Pattern ROOT_RESET_PHRASE = Pattern.compile(
+            "\\b(?:quay|tro) ve danh sach goc\\b"
+    );
+    private static final Pattern BUSINESS_COUNT_QUESTION = Pattern.compile(
+            "\\b(?:bao nhieu|may|so luong|tong so) (?:cong ty|doanh nghiep|don vi|dn)\\b"
+    );
+    private static final Pattern IMPLICIT_BUSINESS_REFERENCE = Pattern.compile(
+            "\\b(?:(?:nhung|cac) (?:thang|ben|don vi) nao|(?:bo|loai|loai bo) (?:may |nhung |cac )?(?:thang|ben|don vi|cong ty|doanh nghiep) (?:da |tam )?ngung|"
+                    + "^(?:con |hien con |vay con )?(?:bao nhieu|may) (?:cong ty|doanh nghiep|don vi|dn)|quay ve danh sach goc|tro ve danh sach goc)\\b"
+    );
     private static final Pattern UNSUPPORTED_BIZ_CRITERIA = Pattern.compile(
             "\\b(nganh nghe|linh vuc|von dieu le|von|nguoi dai dien|giam doc|ngay thanh lap|thanh lap nam|quy mo|doanh thu|chi nhanh)\\b"
     );
@@ -259,6 +271,9 @@ public final class ConversationFilterTool {
     );
     private static final Pattern BIZ_STATUS_NEG_STOPPED = Pattern.compile(
             "\\b(?:khong ngung hoat dong|khong tam ngung|khong bi dong)\\b"
+    );
+    private static final Pattern BIZ_STATUS_EXCLUDE_STOPPED = Pattern.compile(
+            "\\b(?:bo|loai|loai bo|bo qua|loai tru|tru)\\b.*?\\b(?:ngung hoat dong|tam ngung|da dong|nghi|giai the)\\b"
     );
     private static final Pattern BIZ_STATUS_STOPPED = Pattern.compile(
             "\\b(?:ngung hoat dong|tam ngung|da dong|nghi|giai the)\\b"
@@ -448,6 +463,8 @@ public final class ConversationFilterTool {
         String q = AiKnowledgeService.fold(question);
         boolean onlyErrors = q.matches(".*\\b(loi|that bai|khong tra duoc|khong tim thay|bi loi|loi tra cuu)\\b.*");
         boolean useRootSet = ROOT_SET_PHRASE.matcher(q).find();
+        boolean listRoot = ROOT_RESET_PHRASE.matcher(q).find();
+        boolean countOnly = BUSINESS_COUNT_QUESTION.matcher(q).find();
 
         String includeStatusKey = null;
         String includeStatusLabel = null;
@@ -459,6 +476,10 @@ public final class ConversationFilterTool {
             excludeStatusKey = "dang hoat dong";
             excludeStatusLabel = "trạng thái đang hoạt động";
             locText = BIZ_STATUS_NEG_ACTIVE.matcher(locText).replaceAll(" , ");
+        } else if (BIZ_STATUS_EXCLUDE_STOPPED.matcher(locText).find()) {
+            excludeStatusKey = "ngung";
+            excludeStatusLabel = "trạng thái ngừng/tạm ngừng";
+            locText = BIZ_STATUS_EXCLUDE_STOPPED.matcher(locText).replaceAll(" , ");
         } else if (BIZ_STATUS_NEG_STOPPED.matcher(locText).find()) {
             excludeStatusKey = "ngung";
             excludeStatusLabel = "trạng thái ngừng/tạm ngừng";
@@ -508,10 +529,13 @@ public final class ConversationFilterTool {
         }
 
         if (!onlyErrors && includeAddressKeys.isEmpty() && excludeAddressKeys.isEmpty()
-                && includeStatusKey == null && excludeStatusKey == null && unsupported.isEmpty()) {
+                && includeStatusKey == null && excludeStatusKey == null && unsupported.isEmpty()
+                && !countOnly && !listRoot) {
             return null;
         }
-        return new BusinessFilter(onlyErrors, useRootSet,
+        boolean plain = !onlyErrors && includeAddressKeys.isEmpty() && excludeAddressKeys.isEmpty()
+                && includeStatusKey == null && excludeStatusKey == null;
+        return new BusinessFilter(onlyErrors, useRootSet, countOnly && plain, listRoot && plain,
                 includeAddressKeys, includeAddressLabels,
                 excludeAddressKeys, excludeAddressLabels,
                 includeStatusKey, includeStatusLabel,
@@ -727,11 +751,17 @@ public final class ConversationFilterTool {
 
     public static boolean isBusinessFollowUpQuestion(String question) {
         String q = AiKnowledgeService.fold(question);
+        if (isImplicitBusinessReferenceQuestion(question)) return true;
         boolean refersSet = Pattern.compile("\\b(trong so do|trong danh sach|danh sach tren|danh sach goc|toan bo danh sach|so tren|cac cong ty do|nhung cong ty do|cac dn do|cac dn|dn nao|vua tra|moi tra|cong ty nao|doanh nghiep nao|ma nao)\\b")
                 .matcher(q).find();
         boolean hasFilter = Pattern.compile("\\b(ha noi|o hn|tai hn|tp hn|ho chi minh|hcm|tphcm|sai gon|da nang|hai phong|can tho|dia chi|tinh|thanh pho|hoat dong|ngung|tam ngung|loi|that bai|loc|nganh nghe|von|giam doc|nguoi dai dien)\\b")
                 .matcher(q).find()
                 || LOCATION_CLAUSE.matcher(q).find();
         return refersSet && hasFilter;
+    }
+
+    public static boolean isImplicitBusinessReferenceQuestion(String question) {
+        return question != null
+                && IMPLICIT_BUSINESS_REFERENCE.matcher(AiKnowledgeService.fold(question)).find();
     }
 }

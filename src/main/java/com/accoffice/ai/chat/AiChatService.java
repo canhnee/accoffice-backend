@@ -135,6 +135,9 @@ public class AiChatService {
             catch(Exception ignored) { replay.complete(); }
             return replay;
         }
+        boolean immediateBusinessTool = input.mode() == Mode.AUTO
+                && ConversationFilterTool.isImplicitBusinessReferenceQuestion(text)
+                && hasImmediateBusinessTool(userId, input.conversationId());
         String previous = input.mode() == Mode.AUTO
                 ? db.sql("SELECT content FROM ai_messages WHERE conversation_id=? AND role='USER' ORDER BY seq DESC LIMIT 1")
                     .param(input.conversationId()).query(String.class).optional().orElse("")
@@ -181,7 +184,7 @@ public class AiChatService {
         AtomicBoolean stopped=new AtomicBoolean(); stops.put(requestId,new Running(userId,stopped));
         emitter.onCompletion(()->{stopped.set(true);stops.remove(requestId);}); emitter.onTimeout(()->{stop(userId,requestId);emitter.complete();});
         final ChatRoute initialRoute = route;
-        Runnable launch=()->CompletableFuture.runAsync(()->generate(userId,input,initialRoute,requestId,userMessage,assistantMessage,emitter,stopped));
+        Runnable launch=()->CompletableFuture.runAsync(()->generate(userId,input,initialRoute,requestId,userMessage,assistantMessage,emitter,stopped,immediateBusinessTool));
         if(TransactionSynchronizationManager.isSynchronizationActive())
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){@Override public void afterCommit(){launch.run();}});
         else launch.run();
@@ -190,7 +193,8 @@ public class AiChatService {
 
     public void stop(long userId, UUID requestId) { Running running=stops.get(requestId); if(running!=null&&running.userId()==userId){running.stopped().set(true);try{if(running.body!=null)running.body.close();}catch(Exception ignored){}} }
 
-    private void generate(long userId, Send input, ChatRoute initial, UUID requestId, UUID userMessageId, UUID assistantId, SseEmitter emitter, AtomicBoolean stopped) {
+    private void generate(long userId, Send input, ChatRoute initial, UUID requestId, UUID userMessageId, UUID assistantId, SseEmitter emitter, AtomicBoolean stopped,
+                          boolean immediateBusinessTool) {
         StringBuilder answer=new StringBuilder();
         AiGatewayClient.Stream stream=null; String model=null; long promptTokens=0, completionTokens=0;
         long responsePromptTokens=0, responseCompletionTokens=0; boolean totalsCombined=false;
@@ -200,6 +204,18 @@ public class AiChatService {
         try {
             ChatRoute route = initial;
             String question = input.content();
+            if (initial.kind() == ChatRoute.Kind.LOCAL_PLAN && LocalReadPlan.needsPlanner(initial.steps())) {
+                if (stopped.get()) throw new java.util.concurrent.CancellationException();
+                route = ChatRoute.of(ChatRoute.Kind.LOCAL_PLAN);
+                try {
+                    var call = gateway.planReads(initial.steps().stream().map(LocalReadPlan.Step::plannerText).toList(), callBudget);
+                    promptTokens += call.promptTokens();
+                    completionTokens += call.completionTokens();
+                    if ("plan_reads".equals(call.name())) route = LocalReadPlan.validate(initial.steps(), call.query());
+                } catch (com.accoffice.ai.gateway.AiGatewayException unavailable) {
+                    // An invalid or unavailable plan must never run partial steps.
+                }
+            }
             if (input.mode() == Mode.AUTO && initial.kind() == ChatRoute.Kind.CHAT) {
                 String q = AiKnowledgeService.fold(question);
                 boolean noTools = !ChatRoute.canContinue(question);
@@ -265,14 +281,18 @@ public class AiChatService {
             String direct = route.kind() == ChatRoute.Kind.LOCAL_PLAN
                     ? runLocalPlan(route.steps(), userId, stopped,
                             kind -> safeSend(emitter, SseEmitter.event().name("route").data(Map.of("kind", kind.name()))))
-                    : directAnswer(route, userId, input.conversationId(), refs, question, stopped);
+                    : directAnswer(route, userId, input.conversationId(), refs, question, stopped, immediateBusinessTool);
             if (direct != null) {
                 if (route.kind() == ChatRoute.Kind.FEATURE_NAVIGATION && direct.contains("Quản trị viên (Admin)")) {
                     db.sql("UPDATE ai_messages SET local_only=true WHERE id IN (?,?)")
                             .param(userMessageId).param(assistantId).update();
                 }
                 // Return exact registry values without sending identifiers to the model for this turn.
-                model = "local-" + route.kind().name();
+                boolean rejectedImplicitBusinessReference = route.kind() == ChatRoute.Kind.BUSINESS_FILTER
+                        && ConversationFilterTool.isImplicitBusinessReferenceQuestion(question)
+                        && !immediateBusinessTool;
+                model = rejectedImplicitBusinessReference
+                        ? "local-BUSINESS_REFERENCE_REJECTED" : "local-" + route.kind().name();
                 guarded = !refs.isEmpty();
                 if (guarded) {
                     transactions.executeWithoutResult(tx -> saveSources(userId, assistantId, refs, Set.of()));
@@ -713,7 +733,8 @@ public class AiChatService {
         };
     }
 
-    private String directAnswer(ChatRoute route, long userId, UUID conversationId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped) {
+    private String directAnswer(ChatRoute route, long userId, UUID conversationId, List<AiKnowledgeService.SearchResult> refs, String question, AtomicBoolean stopped,
+                                boolean immediateBusinessTool) {
         return switch (route.kind()) {
             case CHAT -> null;
             case VAT, MY_USAGE, USAGE_SCOPE, PERSONAL_FILES, FILE_SCOPE -> localRead(route, userId, question);
@@ -721,7 +742,9 @@ public class AiChatService {
             case INVOICE_NAVIGATION -> "Vào **Hóa đơn** trên thanh menu, chọn mục **Album mẫu hóa đơn và báo giá**."
                     + " Bạn có thể lọc theo nhà cung cấp hoặc tìm theo tên mẫu.\n\n" + ALBUM_LINK;
             case FEATURE_NAVIGATION -> navigateFeature(route.code().isBlank() ? question : route.code(), userId, refs);
-            case BUSINESS_FILTER -> filterBusinessResults(userId, conversationId, question);
+            case BUSINESS_FILTER -> !immediateBusinessTool && ConversationFilterTool.isImplicitBusinessReferenceQuestion(question)
+                    ? "Mình chưa có danh sách doanh nghiệp vừa tra ở lượt ngay trước đó để lọc. Bạn gửi danh sách MST để tra trước nhé."
+                    : filterBusinessResults(userId, conversationId, question);
             case LOCAL_PLAN -> throw new IllegalStateException("Local plan requires step execution");
             case WORKFLOW -> null;
             case INVOICE_SAMPLES -> invoiceSamples(route.code(), question);
@@ -803,6 +826,20 @@ public class AiChatService {
         } catch (Exception ignored) { /* Do not break lookup response if structured snapshot fails. */ }
     }
 
+    private boolean hasImmediateBusinessTool(long userId, UUID conversationId) {
+        return db.sql("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM ai_messages m
+                    JOIN ai_usage_logs l ON l.message_id=m.id AND l.user_id=?
+                    WHERE m.conversation_id=? AND m.role='ASSISTANT'
+                      AND m.seq=(SELECT max(seq) FROM ai_messages WHERE conversation_id=?)
+                      AND m.status='COMPLETED'
+                      AND l.model IN ('local-BUSINESS','local-BUSINESS_FILTER')
+                )
+                """).param(userId).param(conversationId).param(conversationId).query(Boolean.class).single();
+    }
+
     private String filterBusinessResults(long userId, UUID conversationId, String question) {
         var filter = ConversationFilterTool.parseBusinessFilter(question);
         if (filter == null) {
@@ -818,7 +855,7 @@ public class AiChatService {
                 ? "result_type='BUSINESS_LOOKUP'"
                 : "result_type IN ('BUSINESS_LOOKUP','BUSINESS_FILTERED')";
         var latest = db.sql("""
-                SELECT result_type, source, rows_json::text AS rows_text, filter_json::text AS filter_text, created_at, expires_at
+                SELECT result_type, source, rows_json::text AS rows_text, filter_json->>'scope' AS snapshot_scope, created_at, expires_at
                 FROM ai_conversation_results
                 WHERE conversation_id=? AND user_id=? AND """ + " " + typeClause + " " + """
                 ORDER BY created_at DESC, (result_type='BUSINESS_FILTERED') DESC LIMIT 1
@@ -827,7 +864,7 @@ public class AiChatService {
                         rs.getString("result_type"),
                         rs.getString("source"),
                         rs.getString("rows_text"),
-                        rs.getString("filter_text"),
+                        rs.getString("snapshot_scope"),
                         rs.getObject("created_at", OffsetDateTime.class),
                         rs.getObject("expires_at", OffsetDateTime.class)
                 }).optional();
@@ -856,7 +893,27 @@ public class AiChatService {
         var errorRows = rows.stream().filter(r -> !r.ok()).toList();
         String timeVn = createdAt.atZoneSameInstant(ConversationFilterTool.VN_ZONE)
                 .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy"));
-        String scopeLabel = "BUSINESS_FILTERED".equals(snapType) ? "tập kết quả đã lọc trước đó" : "danh sách gốc";
+        String snapshotScope = (String) snap[3];
+        String scopeLabel = "ROOT".equals(snapshotScope) || "BUSINESS_LOOKUP".equals(snapType)
+                ? "danh sách gốc" : "tập kết quả đã lọc trước đó";
+
+        if (filter.countOnly()) {
+            return "Trong " + scopeLabel + " có **" + okRows.size() + " doanh nghiệp tra thành công**"
+                    + (errorRows.isEmpty() ? "." : " và **" + errorRows.size() + " mã lỗi**.")
+                    + "\n\n- Nguồn: " + snapSource + " · Thời điểm: " + timeVn + " (giờ Việt Nam).";
+        }
+
+        if (filter.listRoot()) {
+            saveBusinessSnapshot(userId, conversationId, "BUSINESS_FILTERED", snapSource,
+                    Map.of("scope", "ROOT", "label", "danh sách gốc"), rows, expiresAt);
+            StringBuilder rootOut = new StringBuilder("Đã quay về danh sách gốc: **")
+                    .append(okRows.size()).append(" doanh nghiệp tra thành công** và **")
+                    .append(errorRows.size()).append(" mã lỗi**.");
+            for (var row : rows) rootOut.append("\n\n").append(formatBusinessRow(row));
+            rootOut.append("\n\n- Nguồn: ").append(snapSource).append(" · Thời điểm: ").append(timeVn)
+                    .append(" (giờ Việt Nam).");
+            return rootOut.toString();
+        }
 
         // Error-only query combined with location/status: NEVER return successful companies as errors!
         if (filter.onlyErrors()) {

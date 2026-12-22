@@ -51,6 +51,39 @@ public enum AgentTool {
     public record Selection(String name, String query) {}
     private static final Selection NONE = new Selection("", "");
 
+    private static final List<String> READS = List.of("personal_files", "my_usage", "vat");
+
+    public static Map<String,Object> planSchema(int count) {
+        var steps = Map.of("type","array", "minItems",count, "maxItems",count,
+                "items",Map.of("type","string", "enum",READS));
+        return Map.of("type","function","function",Map.of("name","plan_reads",
+                "description","Chọn đúng một công cụ cho mỗi dòng theo thứ tự. Không thêm đối số.",
+                "parameters",Map.of("type","object","additionalProperties",false,
+                        "properties",Map.of("steps",steps),"required",List.of("steps"))));
+    }
+
+    public static Selection decodePlan(JsonNode calls, ObjectMapper mapper, int count) {
+        if (count < 2 || count > 3 || !calls.isArray() || calls.size()!=1
+                || !"function".equals(calls.get(0).path("type").asText())) return NONE;
+        var fn = calls.get(0).path("function");
+        if (!"plan_reads".equals(fn.path("name").asText()) || !fn.path("arguments").isTextual()) return NONE;
+        try {
+            JsonNode args = mapper.readerFor(JsonNode.class)
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readValue(fn.get("arguments").textValue());
+            if (!args.isObject() || args.size()!=1 || !args.path("steps").isArray() || args.get("steps").size()!=count)
+                return NONE;
+            var names = new java.util.ArrayList<String>();
+            for (var step : args.get("steps")) {
+                if (!step.isTextual() || !READS.contains(step.textValue())) return NONE;
+                names.add(step.textValue());
+            }
+            return new Selection("plan_reads",String.join(",",names));
+        } catch (IOException ignored) {
+            return NONE;
+        }
+    }
+
     public static Selection decode(JsonNode calls, ObjectMapper mapper) {
         if (!calls.isArray() || calls.size()!=1 || !"function".equals(calls.get(0).path("type").asText())) return NONE;
         var fn = calls.get(0).path("function");
